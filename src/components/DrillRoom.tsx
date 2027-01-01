@@ -5,16 +5,24 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Compass,
   Copy,
   KeyRound,
   Loader2,
   Mic,
   Plus,
   RefreshCw,
+  RotateCcw,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
+import {
+  checkStagePass,
+  evaluatePlacement,
+  getStageConfig,
+  isBossRound,
+} from '../data/curriculum';
 import signpostsRaw from '../data/signposts.json';
 import {
   AudioRecorderController,
@@ -28,16 +36,25 @@ import {
   buildCoachPrompt,
   extractFillerStatsFromFeedback,
 } from '../lib/geminiCoach';
-import { BUILTIN_PROMPTS, useDrillStore } from '../store/useDrillStore';
+import {
+  ARCHETYPE_LABELS,
+  generatePrompt,
+  getPptTransitions,
+  pickClozeFrame,
+  updateWeakQueueAfterSession,
+} from '../lib/promptGenerator';
+import { useDrillStore } from '../store/useDrillStore';
 import type {
   AiFeedback,
+  Archetype,
   AttemptMetrics,
   AttemptRecord,
   DrillSession,
   DrillStage,
+  GeneratedPrompt,
   LangCode,
   PptSlideCard,
-  PromptItem,
+  PrepCheckState,
   SignpostData,
 } from '../types';
 import { DeltaCard } from './DeltaCard';
@@ -60,6 +77,8 @@ const PREP_LIGHTS = [
 
 const SPEAKING_STAGES: DrillStage[] = ['SPEAK_1', 'SPEAK_EN', 'SHOCK_QA', 'RETRY_2'];
 
+type AttemptPhaseKey = 'try1' | 'bridge_en' | 'qa1' | 'qa2' | 'try2';
+
 function countWordsEn(text: string): number {
   const trimmed = text.trim();
   if (!trimmed) return 0;
@@ -71,24 +90,30 @@ function isWithinLimit(text: string, lang: LangCode, maxZhChars: number, maxEnWo
   return countWordsEn(text) <= maxEnWords;
 }
 
-function pickRandomPrompt(pool: PromptItem[], excludeId?: string): PromptItem {
-  const list = pool.length > 0 ? pool : BUILTIN_PROMPTS;
-  if (list.length === 1) return list[0];
-  const filtered = excludeId ? list.filter((p) => p.id !== excludeId) : list;
-  const target = filtered.length > 0 ? filtered : list;
-  return target[Math.floor(Math.random() * target.length)];
-}
-
-function pickFollowUp(prompt: PromptItem, lang: LangCode): string {
+function pickDistinctFollowUps(
+  prompt: GeneratedPrompt,
+  lang: LangCode,
+  count: number,
+): string[] {
+  if (count <= 0) return [];
   const primary = lang === 'en' ? prompt.followUpsEn : prompt.followUpsZh;
   const fallback = lang === 'en' ? prompt.followUpsZh : prompt.followUpsEn;
-  const list = primary.length > 0 ? primary : fallback;
-  if (list.length === 0) {
-    return lang === 'en'
-      ? 'Sum up your core argument in one clear sentence and name one risk.'
-      : '用一句话总结核心观点，并指出它最容易被反驳的一个点。';
+  const merged = Array.from(new Set([...primary, ...fallback].map((s) => s.trim()).filter(Boolean)));
+  const pool = [...merged];
+  // Shuffle
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
   }
-  return list[Math.floor(Math.random() * list.length)];
+  const picked = pool.slice(0, count);
+  while (picked.length < count) {
+    picked.push(
+      lang === 'en'
+        ? 'Close with one clear takeaway in under 12 words.'
+        : '用一句 15 字以内的话收尾，只让我记住一个词。',
+    );
+  }
+  return picked;
 }
 
 function makeDefaultSlides(defaultDurationSec: number): PptSlideCard[] {
@@ -150,7 +175,6 @@ const AiSummaryTable: React.FC<AiSummaryTableProps> = ({
 
   return (
     <div className={`space-y-3 text-xs ${compact ? '' : 'pt-1'}`}>
-      {/* 1. 水词统计表 */}
       <div className="overflow-hidden rounded-lg border border-border-sub bg-bg-main">
         <div className="flex items-center justify-between border-b border-border-sub px-3 py-2 text-[11px]">
           <span className="font-semibold text-text-main">1. 水词 / 口头禅统计</span>
@@ -184,7 +208,6 @@ const AiSummaryTable: React.FC<AiSummaryTableProps> = ({
         )}
       </div>
 
-      {/* 2. PREP 结构检查表 */}
       <div className="overflow-hidden rounded-lg border border-border-sub bg-bg-main">
         <div className="border-b border-border-sub px-3 py-2 text-[11px] font-semibold text-text-main">
           2. PREP 结构检查
@@ -211,7 +234,6 @@ const AiSummaryTable: React.FC<AiSummaryTableProps> = ({
         </div>
       </div>
 
-      {/* 3. 2 句自然口语升级 */}
       <div className="overflow-hidden rounded-lg border border-border-sub bg-bg-main">
         <div className="border-b border-border-sub px-3 py-2 text-[11px] font-semibold text-text-main">
           3. 口语表达升级（2 句）
@@ -233,7 +255,6 @@ const AiSummaryTable: React.FC<AiSummaryTableProps> = ({
         )}
       </div>
 
-      {/* 4. 逻辑漏洞刁钻追问 */}
       {feedback.shockFollowUp && (
         <div className="rounded-lg border border-warn-amber/40 bg-warn-amber/10 px-3 py-2.5">
           <div className="text-[11px] font-semibold text-warn-amber">4. 逻辑漏洞刁钻追问</div>
@@ -262,8 +283,13 @@ export const DrillRoom: React.FC = () => {
     selectedMode,
     selectedLang,
     selectedCategory,
+    selectedArchetype,
+    activeDrillKind,
+    activeStageNum,
+    forceWeakReviewNext,
     settings,
-    customPrompts,
+    customTopics,
+    curriculumState,
     hasCalibrated,
     mediaStream,
     audioContext,
@@ -273,31 +299,141 @@ export const DrillRoom: React.FC = () => {
     releaseMedia,
     updateSettings,
     setCalibrated,
+    markTopicSeen,
+    applyCurriculumSettlement,
+    completePlacement,
+    configureDrillLaunch,
     addSession,
     updateAttemptFillers,
     updateAttemptAiFeedback,
     setActiveView,
   } = useDrillStore();
 
-  const promptPool = useMemo(() => {
-    const all = [...BUILTIN_PROMPTS, ...customPrompts];
-    if (selectedCategory === 'all') return all;
-    if (selectedCategory === 'custom') return customPrompts;
-    return all.filter((p) => p.category === selectedCategory);
-  }, [selectedCategory, customPrompts]);
+  // Compute round config once per mount (or updated on "Start Another")
+  const [roundNonce, setRoundNonce] = useState(0);
+  const [roundStageNum, setRoundStageNum] = useState<0 | 1 | 2 | 3 | 4 | 5>(activeStageNum);
+  const [roundKind, setRoundKind] = useState(activeDrillKind);
+  const [isBoss, setIsBoss] = useState<boolean>(
+    activeDrillKind === 'stage' && isBossRound(activeStageNum, curriculumState),
+  );
+
+  const stageCfg = useMemo(() => getStageConfig(roundStageNum), [roundStageNum]);
+
+  const effectiveCfg = useMemo(() => {
+    if (roundKind === 'placement') {
+      return {
+        durationSec: 60,
+        prepSeconds: 10,
+        enableSlots: true,
+        maxConstraintStage: 4,
+        showCloze: false,
+        showPrepLights: true,
+        showSignposts: false,
+        blurEnabled: true,
+        hideKeywordsOnStart: false,
+        requireRetry2: false,
+        bilingualSwitch: false,
+        followUpCount: 1 as 0 | 1 | 2,
+        archetypes: ['choice', 'explain', 'story', 'rescue', 'word_pair'] as Archetype[],
+      };
+    }
+    if (roundKind === 'free') {
+      return {
+        durationSec: settings.defaultDurationSec,
+        prepSeconds: settings.prepSeconds,
+        enableSlots: true,
+        maxConstraintStage: 4,
+        showCloze: false,
+        showPrepLights: true,
+        showSignposts: true,
+        blurEnabled: settings.blurEnabled,
+        hideKeywordsOnStart: false,
+        requireRetry2: false,
+        bilingualSwitch: selectedMode === 'bilingual_switch',
+        followUpCount: 1 as 0 | 1 | 2,
+        archetypes:
+          selectedArchetype === 'all'
+            ? (['choice', 'explain', 'story', 'rescue', 'word_pair'] as Archetype[])
+            : [selectedArchetype],
+      };
+    }
+    return {
+      durationSec: stageCfg.durationSec,
+      prepSeconds: stageCfg.prepSeconds,
+      enableSlots: stageCfg.enableSlots,
+      maxConstraintStage: roundStageNum,
+      showCloze: stageCfg.showCloze,
+      showPrepLights: stageCfg.showPrepLights,
+      showSignposts: stageCfg.showSignposts,
+      blurEnabled: stageCfg.blurEnabled,
+      hideKeywordsOnStart: stageCfg.hideKeywordsOnStart,
+      requireRetry2: stageCfg.requireRetry2,
+      bilingualSwitch: stageCfg.bilingualSwitch,
+      followUpCount: (isBoss ? 2 : stageCfg.followUpCount) as 0 | 1 | 2,
+      archetypes:
+        roundStageNum === 2 && ((curriculumState.stagePasses[2] ?? 0) + 1) % 3 === 0
+          ? (['explain'] as Archetype[])
+          : stageCfg.archetypes,
+    };
+  }, [
+    roundKind,
+    roundStageNum,
+    isBoss,
+    stageCfg,
+    settings.defaultDurationSec,
+    settings.prepSeconds,
+    settings.blurEnabled,
+    selectedMode,
+    selectedArchetype,
+    curriculumState.stagePasses,
+  ]);
+
+  const drawNextPrompt = useCallback(
+    (excludeTopicId?: string, allowWeak = true): GeneratedPrompt => {
+      const res = generatePrompt({
+        customTopics,
+        allowedArchetypes: effectiveCfg.archetypes,
+        categoryFilter: roundKind === 'free' ? selectedCategory : 'all',
+        enableSlots: effectiveCfg.enableSlots,
+        maxConstraintStage: effectiveCfg.maxConstraintStage,
+        showCloze: effectiveCfg.showCloze,
+        seenTopicIds: curriculumState.seenTopicIds,
+        weakQueue: allowWeak && roundKind !== 'placement' ? curriculumState.weakQueue : [],
+        excludeTopicId,
+        isBoss,
+        forceWeakReview: allowWeak && forceWeakReviewNext,
+      });
+      markTopicSeen(res.prompt.topicId, res.releasedSeenHalf);
+      return res.prompt;
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [roundNonce, roundKind, roundStageNum, isBoss, selectedCategory, selectedArchetype],
+  );
+
+  const [prompt, setPrompt] = useState<GeneratedPrompt>(() => drawNextPrompt(undefined, true));
+  const [baseLang, setBaseLang] = useState<LangCode>(() =>
+    effectiveCfg.bilingualSwitch
+      ? 'zh'
+      : prompt.suggestedLang ?? selectedLang,
+  );
+  const [clozeText, setClozeText] = useState<string>(
+    () => (baseLang === 'en' ? prompt.clozeEn : prompt.clozeZh) ?? '',
+  );
+
+  const isBilingual = effectiveCfg.bilingualSwitch;
+  const isPpt = roundKind === 'free' && selectedMode === 'ppt_roadmap';
 
   const initialStage: DrillStage = hasCalibrated ? 'PREP' : 'CALIBRATE';
   const [stage, setStage] = useState<DrillStage>(initialStage);
-  const [prompt, setPrompt] = useState<PromptItem>(() => pickRandomPrompt(promptPool));
 
-  // Prep skeleton state (impromptu / bilingual)
+  // Prep skeleton state
   const [conclusion, setConclusion] = useState('');
   const [keywords, setKeywords] = useState<[string, string, string]>(['', '', '']);
   const [skeletonWarn, setSkeletonWarn] = useState<string | null>(null);
 
   // PPT roadmap state
   const [slides, setSlides] = useState<PptSlideCard[]>(() =>
-    makeDefaultSlides(settings.defaultDurationSec),
+    makeDefaultSlides(effectiveCfg.durationSec),
   );
   const [pasteWarn, setPasteWarn] = useState<string | null>(null);
   const [slideIdx, setSlideIdx] = useState(0);
@@ -308,71 +444,91 @@ export const DrillRoom: React.FC = () => {
   const [enAnchors, setEnAnchors] = useState<[string, string, string]>(['', '', '']);
   const [bridgeSignpostsOpen, setBridgeSignpostsOpen] = useState(false);
 
-  // Shock QA state
-  const [followUpText, setFollowUpText] = useState('');
+  // Multi-question Shock QA state
+  const [qaQueue, setQaQueue] = useState<string[]>([]);
+  const [qaIndex, setQaIndex] = useState<number>(0);
   const [qaPhase, setQaPhase] = useState<'countdown' | 'recording'>('countdown');
   const [qaIceSec, setQaIceSec] = useState(3);
+  const currentFollowUpText = qaQueue[qaIndex] ?? '';
 
   // Timers & live audio metrics
-  const [remainSec, setRemainSec] = useState<number>(settings.prepSeconds);
+  const [remainSec, setRemainSec] = useState<number>(effectiveCfg.prepSeconds);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [liveRms, setLiveRms] = useState<number>(0);
   const [silenceSec, setSilenceSec] = useState<number>(0);
   const [recordingError, setRecordingError] = useState<string | null>(null);
 
-  // Captured attempts in current round
-  const [captured, setCaptured] = useState<Partial<Record<'try1' | 'bridge_en' | 'qa' | 'try2', CapturedAttempt>>>({});
+  // Captured attempts
+  const [captured, setCaptured] = useState<Partial<Record<AttemptPhaseKey, CapturedAttempt>>>({});
   const sessionIdRef = useRef<string>(`sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
   const savedToStoreRef = useRef(false);
 
-  // Review & Retry state
-  const [reviewTab, setReviewTab] = useState<'try1' | 'bridge_en' | 'qa'>('try1');
+  // Review, PREP self-check & Retry state
+  const [reviewTab, setReviewTab] = useState<AttemptPhaseKey>('try1');
+  const [prepSelfCheck, setPrepSelfCheck] = useState<PrepCheckState>({
+    point: false,
+    reason: false,
+    example: false,
+    summary: false,
+  });
   const [goalNote, setGoalNote] = useState('');
-  const [retryLang, setRetryLang] = useState<LangCode>(
-    selectedMode === 'bilingual_switch' ? 'en' : selectedLang,
-  );
+  const [retryLang, setRetryLang] = useState<LangCode>(isBilingual ? 'en' : baseLang);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [deltaCompareBase, setDeltaCompareBase] = useState<'bridge_en' | 'try1'>(
-    selectedMode === 'bilingual_switch' ? 'bridge_en' : 'try1',
+    isBilingual ? 'bridge_en' : 'try1',
   );
 
+  // Settlement feedback state
+  const [gateResult, setGateResult] = useState<{
+    passed: boolean;
+    reasons: string[];
+    unlockedNextStage?: number;
+    newPassCount?: number;
+    consecutiveFails?: number;
+  } | null>(null);
+  const [placementResult, setPlacementResult] = useState<{
+    unlockedStage: 0 | 1 | 2 | 3 | 4;
+    reason: string;
+  } | null>(null);
+
   // In-app Gemini AI Coach diagnosis state per phase
-  const [aiLoading, setAiLoading] = useState<Partial<Record<'try1' | 'bridge_en' | 'qa' | 'try2', boolean>>>({});
-  const [aiError, setAiError] = useState<Partial<Record<'try1' | 'bridge_en' | 'qa' | 'try2', string | null>>>({});
+  const [aiLoading, setAiLoading] = useState<Partial<Record<AttemptPhaseKey, boolean>>>({});
+  const [aiError, setAiError] = useState<Partial<Record<AttemptPhaseKey, string | null>>>({});
   const [inlineApiKey, setInlineApiKey] = useState(settings.geminiApiKey);
   const [inlinePrivacy, setInlinePrivacy] = useState(settings.privacyAccepted);
   const aiAutoTriggeredRef = useRef<Set<string>>(new Set());
 
-  // Modals: Exit confirm & Interruption re-auth
+  // Modals
   const [exitModalOpen, setExitModalOpen] = useState(false);
   const [interruptReason, setInterruptReason] = useState<string | null>(null);
   const [reauthorizing, setReauthorizing] = useState(false);
 
-  // Refs for recorder / video / stage synchronization
+  // Refs
   const recorderRef = useRef<AudioRecorderController | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const finishingRef = useRef(false);
   const stageRef = useRef<DrillStage>(stage);
   stageRef.current = stage;
+  const capturedRef = useRef(captured);
+  capturedRef.current = captured;
 
-  const isBilingual = selectedMode === 'bilingual_switch';
-  const isPpt = selectedMode === 'ppt_roadmap';
   const activeSpeakLang: LangCode = useMemo(() => {
     if (stage === 'SPEAK_EN') return 'en';
     if (stage === 'RETRY_2') return retryLang;
-    if (stage === 'SHOCK_QA') return isBilingual ? 'en' : selectedLang;
-    return isBilingual ? 'zh' : selectedLang;
-  }, [stage, retryLang, isBilingual, selectedLang]);
+    if (stage === 'SHOCK_QA') return isBilingual ? 'en' : baseLang;
+    return isBilingual ? 'zh' : baseLang;
+  }, [stage, retryLang, isBilingual, baseLang]);
 
   const currentTotalDurationSec = useMemo(() => {
     if (stage === 'SHOCK_QA') return 30;
     if (isPpt && (stage === 'SPEAK_1' || stage === 'RETRY_2')) {
       return Math.max(15, slides.reduce((sum, s) => sum + Math.max(5, s.durationSec), 0));
     }
-    return settings.defaultDurationSec;
-  }, [stage, isPpt, slides, settings.defaultDurationSec]);
+    return effectiveCfg.durationSec;
+  }, [stage, isPpt, slides, effectiveCfg.durationSec]);
 
   const hasVideoTrack = Boolean(mediaStream && mediaStream.getVideoTracks().length > 0);
+  const isAiConfigured = Boolean(settings.geminiApiKey.trim() && settings.privacyAccepted);
 
   // Attach camera stream to PiP <video>
   useEffect(() => {
@@ -386,7 +542,7 @@ export const DrillRoom: React.FC = () => {
     }
   }, [mediaStream, hasVideoTrack, stage]);
 
-  // Cleanup recorder & release media ONLY on full unmount
+  // Cleanup on unmount
   useEffect(() => {
     return () => {
       recorderRef.current?.abort();
@@ -395,7 +551,7 @@ export const DrillRoom: React.FC = () => {
     };
   }, [releaseMedia]);
 
-  // Listen to visibilitychange during speaking stages to guard against OS background interruption
+  // Guard against background interruption
   useEffect(() => {
     const onVisibilityChange = () => {
       if (document.hidden && SPEAKING_STAGES.includes(stageRef.current) && recorderRef.current) {
@@ -408,7 +564,6 @@ export const DrillRoom: React.FC = () => {
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, []);
 
-  // Silence pressure border styling (only active during speaking stages)
   const silenceBorderClass = useMemo(() => {
     if (!SPEAKING_STAGES.includes(stage)) return 'border-border-sub';
     if (stage === 'SHOCK_QA' && qaPhase === 'countdown') return 'border-border-sub';
@@ -417,7 +572,7 @@ export const DrillRoom: React.FC = () => {
     return 'border-border-sub';
   }, [stage, qaPhase, silenceSec]);
 
-  // Start ambient calibration when entering CALIBRATE
+  // 1. CALIBRATE
   useEffect(() => {
     if (stage !== 'CALIBRATE') return;
     if (!mediaStream || !audioContext) {
@@ -430,24 +585,24 @@ export const DrillRoom: React.FC = () => {
         if (cancelled) return;
         updateSettings({ noiseFloor: floor });
         setCalibrated(true);
-        setRemainSec(settings.prepSeconds);
+        setRemainSec(effectiveCfg.prepSeconds);
         setStage('PREP');
       })
       .catch(() => {
         if (cancelled) return;
         setCalibrated(true);
-        setRemainSec(settings.prepSeconds);
+        setRemainSec(effectiveCfg.prepSeconds);
         setStage('PREP');
       });
     return () => {
       cancelled = true;
     };
-  }, [stage, mediaStream, audioContext, updateSettings, setCalibrated, settings.prepSeconds]);
+  }, [stage, mediaStream, audioContext, updateSettings, setCalibrated, effectiveCfg.prepSeconds]);
 
-  // PREP countdown (non-PPT only)
+  // 2. PREP countdown
   useEffect(() => {
     if (stage !== 'PREP' || isPpt || interruptReason) return;
-    setRemainSec(settings.prepSeconds);
+    setRemainSec(effectiveCfg.prepSeconds);
     const timer = window.setInterval(() => {
       setRemainSec((prev) => {
         if (prev <= 1) {
@@ -459,9 +614,9 @@ export const DrillRoom: React.FC = () => {
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [stage, isPpt, settings.prepSeconds, interruptReason]);
+  }, [stage, isPpt, effectiveCfg.prepSeconds, interruptReason]);
 
-  // BRIDGE fixed 10s countdown (bilingual_switch)
+  // 3. BRIDGE fixed 10s countdown
   useEffect(() => {
     if (stage !== 'BRIDGE' || interruptReason) return;
     setRemainSec(10);
@@ -478,12 +633,26 @@ export const DrillRoom: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [stage, interruptReason]);
 
-  // Finish recording for a given speaking phase and move to next stage
+  const moveToQaOrReview = useCallback(() => {
+    if (effectiveCfg.followUpCount <= 0) {
+      setReviewTab(isBilingual ? 'bridge_en' : 'try1');
+      setStage('REVIEW');
+      return;
+    }
+    const qaLang: LangCode = isBilingual ? 'en' : baseLang;
+    const questions = pickDistinctFollowUps(prompt, qaLang, effectiveCfg.followUpCount);
+    setQaQueue(questions);
+    setQaIndex(0);
+    setQaPhase('countdown');
+    setQaIceSec(3);
+    setStage('SHOCK_QA');
+  }, [effectiveCfg.followUpCount, isBilingual, baseLang, prompt]);
+
   const finishSpeakingPhase = useCallback(
     async (
-      phase: 'try1' | 'bridge_en' | 'qa' | 'try2',
+      phase: AttemptPhaseKey,
       lang: LangCode,
-      nextStage: DrillStage,
+      nextAction: DrillStage | 'QA_OR_REVIEW' | 'NEXT_QA_OR_REVIEW',
       kws: string[],
       conc: string,
     ) => {
@@ -493,7 +662,14 @@ export const DrillRoom: React.FC = () => {
       recorderRef.current = null;
       if (!ctrl) {
         finishingRef.current = false;
-        setStage(nextStage);
+        if (nextAction === 'QA_OR_REVIEW') {
+          moveToQaOrReview();
+        } else if (nextAction === 'NEXT_QA_OR_REVIEW') {
+          setReviewTab(isBilingual ? 'bridge_en' : 'try1');
+          setStage('REVIEW');
+        } else {
+          setStage(nextAction);
+        }
         return;
       }
       try {
@@ -513,20 +689,31 @@ export const DrillRoom: React.FC = () => {
           ...prev,
           [phase]: { record, blob: res.blob, blobId },
         }));
-        if (nextStage === 'REVIEW') {
-          setReviewTab(phase === 'qa' && isBilingual ? 'bridge_en' : 'try1');
+
+        if (nextAction === 'QA_OR_REVIEW') {
+          moveToQaOrReview();
+        } else if (nextAction === 'NEXT_QA_OR_REVIEW') {
+          if (qaIndex + 1 < qaQueue.length) {
+            setQaIndex(qaIndex + 1);
+            setQaPhase('countdown');
+            setQaIceSec(3);
+          } else {
+            setReviewTab(isBilingual ? 'bridge_en' : 'try1');
+            setStage('REVIEW');
+          }
+        } else {
+          setStage(nextAction);
         }
-        setStage(nextStage);
       } catch {
         setRecordingError('结束录音失败，请重试。');
       } finally {
         finishingRef.current = false;
       }
     },
-    [isBilingual],
+    [isBilingual, moveToQaOrReview, qaIndex, qaQueue.length],
   );
 
-  // Start recording for SPEAK_1 / SPEAK_EN / RETRY_2
+  // SPEAK_1 / SPEAK_EN / RETRY_2 recorder lifecycle
   useEffect(() => {
     if (stage !== 'SPEAK_1' && stage !== 'SPEAK_EN' && stage !== 'RETRY_2') return;
     if (interruptReason) return;
@@ -535,18 +722,18 @@ export const DrillRoom: React.FC = () => {
       return;
     }
 
-    const phase: 'try1' | 'bridge_en' | 'try2' =
+    const phase: AttemptPhaseKey =
       stage === 'SPEAK_1' ? 'try1' : stage === 'SPEAK_EN' ? 'bridge_en' : 'try2';
-    const nextStage: DrillStage =
+    const nextAction: DrillStage | 'QA_OR_REVIEW' =
       stage === 'SPEAK_1'
         ? isBilingual
           ? 'BRIDGE'
-          : 'SHOCK_QA'
+          : 'QA_OR_REVIEW'
         : stage === 'SPEAK_EN'
-          ? 'SHOCK_QA'
+          ? 'QA_OR_REVIEW'
           : 'DELTA';
     const lang: LangCode =
-      stage === 'SPEAK_EN' ? 'en' : stage === 'RETRY_2' ? retryLang : isBilingual ? 'zh' : selectedLang;
+      stage === 'SPEAK_EN' ? 'en' : stage === 'RETRY_2' ? retryLang : isBilingual ? 'zh' : baseLang;
 
     const kwsForAttempt =
       stage === 'SPEAK_EN' || (stage === 'RETRY_2' && isBilingual && retryLang === 'en')
@@ -602,7 +789,7 @@ export const DrillRoom: React.FC = () => {
       setRemainSec((prev) => {
         if (prev <= 1) {
           window.clearInterval(timer);
-          void finishSpeakingPhase(phase, lang, nextStage, kwsForAttempt, concForAttempt);
+          void finishSpeakingPhase(phase, lang, nextAction, kwsForAttempt, concForAttempt);
           return 0;
         }
         return prev - 1;
@@ -625,7 +812,7 @@ export const DrillRoom: React.FC = () => {
     isBilingual,
     isPpt,
     retryLang,
-    selectedLang,
+    baseLang,
     settings.noiseFloor,
     settings.sensitivityMultiplier,
     currentTotalDurationSec,
@@ -654,18 +841,13 @@ export const DrillRoom: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [isPpt, stage, slides, interruptReason]);
 
-  // SHOCK_QA: 3s ice-breaker countdown -> 30s auto recording
+  // SHOCK_QA 3s ice-breaker countdown (runs each time qaIndex changes while in countdown)
   useEffect(() => {
-    if (stage !== 'SHOCK_QA' || interruptReason) return;
-    const qaLang: LangCode = isBilingual ? 'en' : selectedLang;
-    const q = pickFollowUp(prompt, qaLang);
-    setFollowUpText(q);
-    setQaPhase('countdown');
+    if (stage !== 'SHOCK_QA' || qaPhase !== 'countdown' || interruptReason) return;
     setQaIceSec(3);
     setElapsedSec(0);
     setSilenceSec(0);
     setLiveRms(0);
-
     const iceTimer = window.setInterval(() => {
       setQaIceSec((prev) => {
         if (prev <= 1) {
@@ -677,8 +859,9 @@ export const DrillRoom: React.FC = () => {
       });
     }, 1000);
     return () => window.clearInterval(iceTimer);
-  }, [stage, isBilingual, selectedLang, prompt, interruptReason]);
+  }, [stage, qaPhase, qaIndex, interruptReason]);
 
+  // SHOCK_QA 30s recording
   useEffect(() => {
     if (stage !== 'SHOCK_QA' || qaPhase !== 'recording' || interruptReason) return;
     if (!mediaStream || !audioContext) {
@@ -686,7 +869,8 @@ export const DrillRoom: React.FC = () => {
       return;
     }
 
-    const qaLang: LangCode = isBilingual ? 'en' : selectedLang;
+    const qaLang: LangCode = isBilingual ? 'en' : baseLang;
+    const qaPhaseKey: AttemptPhaseKey = qaIndex === 0 ? 'qa1' : 'qa2';
     setRemainSec(30);
     setElapsedSec(0);
     setSilenceSec(0);
@@ -725,7 +909,13 @@ export const DrillRoom: React.FC = () => {
       setRemainSec((prev) => {
         if (prev <= 1) {
           window.clearInterval(timer);
-          void finishSpeakingPhase('qa', qaLang, 'REVIEW', [], followUpText);
+          void finishSpeakingPhase(
+            qaPhaseKey,
+            qaLang,
+            'NEXT_QA_OR_REVIEW',
+            [],
+            currentFollowUpText,
+          );
           return 0;
         }
         return prev - 1;
@@ -743,24 +933,25 @@ export const DrillRoom: React.FC = () => {
   }, [
     stage,
     qaPhase,
+    qaIndex,
     interruptReason,
     mediaStream,
     audioContext,
     isBilingual,
-    selectedLang,
+    baseLang,
     settings.noiseFloor,
     settings.sensitivityMultiplier,
     finishSpeakingPhase,
-    followUpText,
+    currentFollowUpText,
   ]);
 
-  // DELTA: persist Blobs to Dexie & DrillSession to localStorage + cleanup once
+  // DELTA: persist Blobs, DrillSession, weak queue, and curriculum gate settlement once
   useEffect(() => {
     if (stage !== 'DELTA' || savedToStoreRef.current) return;
     savedToStoreRef.current = true;
 
     const persist = async () => {
-      const order: ('try1' | 'bridge_en' | 'qa' | 'try2')[] = ['try1', 'bridge_en', 'qa', 'try2'];
+      const order: AttemptPhaseKey[] = ['try1', 'bridge_en', 'qa1', 'qa2', 'try2'];
       const attempts: AttemptRecord[] = [];
       for (const key of order) {
         const item = captured[key];
@@ -771,38 +962,112 @@ export const DrillRoom: React.FC = () => {
         attempts.push({
           ...item.record,
           audioBlobId: item.blob.size > 0 ? item.blobId : undefined,
+          prepSelfCheck: key === 'try1' || key === 'try2' ? prepSelfCheck : undefined,
         });
       }
+
+      const stageOrigin =
+        roundKind === 'placement'
+          ? 'placement'
+          : roundKind === 'stage'
+            ? roundStageNum
+            : undefined;
+
+      // Placement evaluation
+      if (roundKind === 'placement') {
+        const mainAtt = attempts.find((a) => a.phase === 'try1') ?? attempts[0];
+        const qaAtt = attempts.find((a) => a.phase === 'qa1' || a.phase === 'qa');
+        if (mainAtt) {
+          setPlacementResult(evaluatePlacement(mainAtt, qaAtt));
+        }
+      }
+
+      // Stage pass gate evaluation (stage drills only)
+      let stagePassed: boolean | undefined;
+      if (roundKind === 'stage') {
+        const res = checkStagePass(roundStageNum, attempts);
+        stagePassed = res.passed;
+        const updatedWeakQueue = updateWeakQueueAfterSession(curriculumState.weakQueue, {
+          comboKey: prompt.comboKey,
+          topicId: prompt.topicId,
+          lastConstraintId: prompt.constraintId,
+          attempts,
+          isWeakReview: prompt.isWeakReview,
+        });
+        const settled = applyCurriculumSettlement({
+          stageOrigin: roundStageNum,
+          passed: res.passed,
+          weakQueue: updatedWeakQueue,
+        });
+        setGateResult({
+          passed: res.passed,
+          reasons: res.reasons,
+          unlockedNextStage: settled.unlockedNextStage,
+          newPassCount: settled.newPassCount,
+          consecutiveFails: settled.consecutiveFails,
+        });
+      } else if (roundKind === 'free') {
+        const updatedWeakQueue = updateWeakQueueAfterSession(curriculumState.weakQueue, {
+          comboKey: prompt.comboKey,
+          topicId: prompt.topicId,
+          lastConstraintId: prompt.constraintId,
+          attempts,
+          isWeakReview: prompt.isWeakReview,
+        });
+        applyCurriculumSettlement({
+          stageOrigin: undefined,
+          weakQueue: updatedWeakQueue,
+        });
+      }
+
+      const constraintLabel =
+        baseLang === 'en' ? prompt.constraintEn : prompt.constraintZh;
+
       const session: DrillSession = {
         id: sessionIdRef.current,
-        mode: selectedMode,
-        promptId: prompt.id,
+        mode: isBilingual ? 'bilingual_switch' : selectedMode,
+        promptId: prompt.topicId,
         promptTitle:
           isPpt && slides[0]?.title.trim()
             ? `PPT: ${slides.map((s) => s.title.trim() || '未命名').join(' / ')}`
-            : isBilingual || selectedLang === 'zh'
+            : isBilingual || baseLang === 'zh'
               ? prompt.titleZh
               : prompt.titleEn,
         goalNote: goalNote.trim(),
         attempts,
         createdAt: Date.now(),
+        stageOrigin,
+        comboKey: prompt.comboKey,
+        topicId: prompt.topicId,
+        constraintLabel,
+        isBoss: isBoss || undefined,
+        stagePassed,
       };
       await addSession(session);
     };
 
     void persist();
-  }, [stage, captured, selectedMode, prompt, isPpt, slides, isBilingual, selectedLang, goalNote, addSession]);
-
-  const capturedRef = useRef(captured);
-  capturedRef.current = captured;
-
-  const isAiConfigured = Boolean(settings.geminiApiKey.trim() && settings.privacyAccepted);
+  }, [
+    stage,
+    captured,
+    prepSelfCheck,
+    roundKind,
+    roundStageNum,
+    isBoss,
+    selectedMode,
+    isBilingual,
+    baseLang,
+    prompt,
+    isPpt,
+    slides,
+    goalNote,
+    curriculumState.weakQueue,
+    applyCurriculumSettlement,
+    addSession,
+  ]);
 
   const runAiDiagnosis = useCallback(
-    async (
-      phase: 'try1' | 'bridge_en' | 'qa' | 'try2',
-      overrideApiKey?: string,
-    ) => {
+    async (phase: AttemptPhaseKey, overrideApiKey?: string) => {
       const target = capturedRef.current[phase];
       if (!target || target.blob.size === 0) return;
 
@@ -810,13 +1075,15 @@ export const DrillRoom: React.FC = () => {
       if (!apiKey) return;
 
       const promptTitle =
-        phase === 'qa'
-          ? followUpText || prompt.titleZh
-          : isPpt && slides[0]?.title.trim()
-            ? `PPT: ${slides.map((s) => s.title.trim() || '未命名').join(' / ')}`
-            : target.record.lang === 'en'
-              ? prompt.titleEn
-              : prompt.titleZh;
+        phase === 'qa1'
+          ? qaQueue[0] || prompt.titleZh
+          : phase === 'qa2'
+            ? qaQueue[1] || prompt.titleZh
+            : isPpt && slides[0]?.title.trim()
+              ? `PPT: ${slides.map((s) => s.title.trim() || '未命名').join(' / ')}`
+              : target.record.lang === 'en'
+                ? prompt.titleEn
+                : prompt.titleZh;
 
       setAiLoading((prev) => ({ ...prev, [phase]: true }));
       setAiError((prev) => ({ ...prev, [phase]: null }));
@@ -868,27 +1135,18 @@ export const DrillRoom: React.FC = () => {
         setAiLoading((prev) => ({ ...prev, [phase]: false }));
       }
     },
-    [
-      settings.geminiApiKey,
-      settings.geminiModel,
-      followUpText,
-      prompt,
-      isPpt,
-      slides,
-      updateAttemptAiFeedback,
-    ],
+    [settings.geminiApiKey, settings.geminiModel, qaQueue, prompt, isPpt, slides, updateAttemptAiFeedback],
   );
 
-  // Auto-run AI diagnosis when entering REVIEW (or switching tabs) if API Key + privacy ready
   useEffect(() => {
     if (stage !== 'REVIEW' || !isAiConfigured) return;
-    const activePhase: 'try1' | 'bridge_en' | 'qa' = captured[reviewTab]
+    const activePhase: AttemptPhaseKey = captured[reviewTab]
       ? reviewTab
       : captured.try1
         ? 'try1'
         : captured.bridge_en
           ? 'bridge_en'
-          : 'qa';
+          : 'qa1';
     const target = captured[activePhase];
     if (!target || target.record.aiFeedback || aiLoading[activePhase]) return;
     const guardKey = `${sessionIdRef.current}-${activePhase}`;
@@ -897,7 +1155,6 @@ export const DrillRoom: React.FC = () => {
     void runAiDiagnosis(activePhase);
   }, [stage, reviewTab, isAiConfigured, captured, aiLoading, runAiDiagnosis]);
 
-  // Auto-run AI diagnosis for Try 2 in DELTA so DeltaCard updates filler density automatically
   useEffect(() => {
     if (stage !== 'DELTA' || !isAiConfigured) return;
     const target = captured.try2;
@@ -908,8 +1165,7 @@ export const DrillRoom: React.FC = () => {
     void runAiDiagnosis('try2');
   }, [stage, isAiConfigured, captured.try2, aiLoading.try2, runAiDiagnosis]);
 
-  // Filler tagging helpers (live in REVIEW & DELTA)
-  const addFillerToPhase = (phase: 'try1' | 'bridge_en' | 'qa' | 'try2', ts: number) => {
+  const addFillerToPhase = (phase: AttemptPhaseKey, ts: number) => {
     setCaptured((prev) => {
       const existing = prev[phase];
       if (!existing) return prev;
@@ -931,7 +1187,7 @@ export const DrillRoom: React.FC = () => {
     });
   };
 
-  const undoFillerInPhase = (phase: 'try1' | 'bridge_en' | 'qa' | 'try2') => {
+  const undoFillerInPhase = (phase: AttemptPhaseKey) => {
     setCaptured((prev) => {
       const existing = prev[phase];
       if (!existing || existing.record.metrics.fillerTimestamps.length === 0) return prev;
@@ -953,7 +1209,6 @@ export const DrillRoom: React.FC = () => {
     });
   };
 
-  // Re-authorize microphone inside click handler
   const handleReauthorize = async () => {
     setReauthorizing(true);
     try {
@@ -977,31 +1232,92 @@ export const DrillRoom: React.FC = () => {
     setActiveView('home');
   };
 
-  const handleStartAnother = () => {
+  const restartRound = (opts?: {
+    stageNum?: 0 | 1 | 2 | 3 | 4 | 5;
+    forceWeak?: boolean;
+  }) => {
     recorderRef.current?.abort();
     recorderRef.current = null;
     sessionIdRef.current = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     savedToStoreRef.current = false;
     aiAutoTriggeredRef.current.clear();
+
+    const targetStage = opts?.stageNum ?? roundStageNum;
+    const nextKind = roundKind === 'placement' ? 'stage' : roundKind;
+    const nextStageCfg = getStageConfig(targetStage);
+    const nextBoss = nextKind === 'stage' && isBossRound(targetStage, curriculumState);
+
+    setRoundKind(nextKind);
+    setRoundStageNum(targetStage);
+    setIsBoss(nextBoss);
+    configureDrillLaunch({
+      kind: nextKind,
+      stageNum: targetStage,
+      forceWeakReview: opts?.forceWeak ?? false,
+    });
+
+    const drawn = generatePrompt({
+      customTopics,
+      allowedArchetypes:
+        nextKind === 'free'
+          ? selectedArchetype === 'all'
+            ? ['choice', 'explain', 'story', 'rescue', 'word_pair']
+            : [selectedArchetype]
+          : nextStageCfg.archetypes,
+      categoryFilter: nextKind === 'free' ? selectedCategory : 'all',
+      enableSlots: nextKind === 'free' ? true : nextStageCfg.enableSlots,
+      maxConstraintStage: nextKind === 'free' ? 4 : targetStage,
+      showCloze: nextKind === 'stage' && nextStageCfg.showCloze,
+      seenTopicIds: curriculumState.seenTopicIds,
+      weakQueue: curriculumState.weakQueue,
+      excludeTopicId: prompt.topicId,
+      isBoss: nextBoss,
+      forceWeakReview: opts?.forceWeak,
+    });
+    markTopicSeen(drawn.prompt.topicId, drawn.releasedSeenHalf);
+
+    const nextLang: LangCode =
+      nextKind === 'stage' && nextStageCfg.bilingualSwitch
+        ? 'zh'
+        : drawn.prompt.suggestedLang ?? selectedLang;
+
+    setRoundNonce((n) => n + 1);
+    setPrompt(drawn.prompt);
+    setBaseLang(nextLang);
+    setClozeText((nextLang === 'en' ? drawn.prompt.clozeEn : drawn.prompt.clozeZh) ?? '');
+    setCaptured({});
+    setPrepSelfCheck({ point: false, reason: false, example: false, summary: false });
+    setGateResult(null);
+    setPlacementResult(null);
     setAiLoading({});
     setAiError({});
-    setCaptured({});
     setConclusion('');
     setKeywords(['', '', '']);
     setEnAnchors(['', '', '']);
     setGoalNote('');
     setSkeletonWarn(null);
     setPasteWarn(null);
-    setPrompt(pickRandomPrompt(promptPool, prompt.id));
-    setRemainSec(settings.prepSeconds);
-    setDeltaCompareBase(isBilingual ? 'bridge_en' : 'try1');
-    setRetryLang(isBilingual ? 'en' : selectedLang);
+    setQaQueue([]);
+    setQaIndex(0);
+    setRemainSec(nextKind === 'free' ? settings.prepSeconds : nextStageCfg.prepSeconds);
+    setDeltaCompareBase(
+      (nextKind === 'stage' && nextStageCfg.bilingualSwitch) ||
+        (nextKind === 'free' && selectedMode === 'bilingual_switch')
+        ? 'bridge_en'
+        : 'try1',
+    );
+    setRetryLang(
+      nextKind === 'stage' && nextStageCfg.bilingualSwitch ? 'en' : nextLang,
+    );
     setStage('PREP');
   };
 
-  // Skeleton validation handlers
   const handleConclusionChange = (val: string) => {
-    const lang: LangCode = isBilingual ? 'zh' : selectedLang;
+    if (effectiveCfg.showCloze) {
+      setConclusion(val);
+      return;
+    }
+    const lang: LangCode = isBilingual ? 'zh' : baseLang;
     if (!isWithinLimit(val, lang, 18, 15)) {
       setSkeletonWarn('删到只剩骨架（中文最多 18 字 / 英文最多 15 词）');
       return;
@@ -1011,7 +1327,15 @@ export const DrillRoom: React.FC = () => {
   };
 
   const handleKeywordChange = (index: 0 | 1 | 2, val: string) => {
-    const lang: LangCode = isBilingual ? 'zh' : selectedLang;
+    if (effectiveCfg.showCloze) {
+      setKeywords((prev) => {
+        const next: [string, string, string] = [...prev];
+        next[index] = val;
+        return next;
+      });
+      return;
+    }
+    const lang: LangCode = isBilingual ? 'zh' : baseLang;
     if (!isWithinLimit(val, lang, 8, 3)) {
       setSkeletonWarn('删到只剩骨架（每个关键词中文最多 8 字 / 英文最多 3 词）');
       return;
@@ -1026,9 +1350,7 @@ export const DrillRoom: React.FC = () => {
 
   const handleSlidePaste = (ev: React.ClipboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     const text = ev.clipboardData.getData('text');
-    const tooManyZh = text.length > 40;
-    const tooManyEn = countWordsEn(text) > 30;
-    if (tooManyZh || tooManyEn) {
+    if (text.length > 40 || countWordsEn(text) > 30) {
       ev.preventDefault();
       setPasteWarn('已拦截超长粘贴（超过 40 字 / 30 词），请精简成要点骨架。');
     } else {
@@ -1042,13 +1364,11 @@ export const DrillRoom: React.FC = () => {
       setSlideIdx(next);
       setSlideRemainSec(Math.max(5, slides[next]?.durationSec ?? 20));
     } else {
-      // Advance immediately to next stage when finishing last slide early
-      const phase = stage === 'RETRY_2' ? 'try2' : 'try1';
-      const nextStage: DrillStage = stage === 'RETRY_2' ? 'DELTA' : 'SHOCK_QA';
+      const phase: AttemptPhaseKey = stage === 'RETRY_2' ? 'try2' : 'try1';
       void finishSpeakingPhase(
         phase,
-        stage === 'RETRY_2' ? retryLang : selectedLang,
-        nextStage,
+        stage === 'RETRY_2' ? retryLang : baseLang,
+        stage === 'RETRY_2' ? 'DELTA' : 'QA_OR_REVIEW',
         [...(slides[0]?.keywords ?? ['', '', ''])],
         slides[0]?.conclusion ?? '',
       );
@@ -1058,9 +1378,8 @@ export const DrillRoom: React.FC = () => {
   const handleCopyPrompt = async () => {
     const att = captured[reviewTab] ?? captured.try1;
     if (!att) return;
-    const promptTitle =
-      isBilingual || selectedLang === 'zh' ? prompt.titleZh : prompt.titleEn;
-    const text = buildCoachPrompt(promptTitle, att.record.lang);
+    const title = isBilingual || baseLang === 'zh' ? prompt.titleZh : prompt.titleEn;
+    const text = buildCoachPrompt(title, att.record.lang);
     try {
       await navigator.clipboard.writeText(text);
       setCopiedPrompt(true);
@@ -1070,7 +1389,7 @@ export const DrillRoom: React.FC = () => {
     }
   };
 
-  const handleActivateInlineAi = (phase: 'try1' | 'bridge_en' | 'qa' | 'try2') => {
+  const handleActivateInlineAi = (phase: AttemptPhaseKey) => {
     const trimmed = inlineApiKey.trim();
     if (!trimmed || !inlinePrivacy) return;
     updateSettings({ geminiApiKey: trimmed, privacyAccepted: true });
@@ -1078,10 +1397,10 @@ export const DrillRoom: React.FC = () => {
     void runAiDiagnosis(phase, trimmed);
   };
 
+  const isSpeakingBody = stage === 'SPEAK_1' || stage === 'SPEAK_EN' || stage === 'RETRY_2';
+  const hideCuesCompletely = effectiveCfg.hideKeywordsOnStart && isSpeakingBody;
   const shouldBlurCues =
-    settings.blurEnabled &&
-    (stage === 'SPEAK_1' || stage === 'SPEAK_EN' || stage === 'RETRY_2') &&
-    elapsedSec >= 10;
+    !hideCuesCompletely && effectiveCfg.blurEnabled && isSpeakingBody && elapsedSec >= 10;
 
   const progressRatio = Math.min(
     1,
@@ -1105,25 +1424,44 @@ export const DrillRoom: React.FC = () => {
         ? currentSlide.keywords
         : keywords;
 
+  const activeAudience = activeSpeakLang === 'en' ? prompt.audienceEn : prompt.audienceZh;
+  const activeConstraint = activeSpeakLang === 'en' ? prompt.constraintEn : prompt.constraintZh;
+  const activeForbidden = activeSpeakLang === 'en' ? prompt.forbiddenEn : prompt.forbiddenZh;
+
+  const stagePassNum = curriculumState.stagePasses[roundStageNum] ?? 0;
+
   return (
     <div
       className={`relative flex min-h-dvh w-full flex-col border-[4px] bg-bg-main transition-colors duration-500 ${silenceBorderClass}`}
     >
-      {/* Minimal Top Bar: ONLY Exit button (no nav, no pause, no re-record) */}
+      {/* Minimal Top Bar */}
       <div className="flex items-center justify-between px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-2">
-        <div className="flex items-center gap-2 text-xs font-medium text-text-muted">
+        <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-text-muted">
           <span className="h-2 w-2 rounded-full bg-accent" />
           <span>
+            {roundKind === 'placement' && '跳级测试 · '}
+            {roundKind === 'stage' && `Stage ${roundStageNum} · `}
             {stage === 'CALIBRATE' && '底噪校准'}
             {stage === 'PREP' && (isPpt ? 'PPT 骨架准备' : '骨架锁定')}
             {stage === 'SPEAK_1' && (isBilingual ? 'SPEAK 1 · 中文' : 'SPEAK 1')}
             {stage === 'BRIDGE' && '中 → 英 桥接'}
             {stage === 'SPEAK_EN' && 'SPEAK · ENGLISH'}
-            {stage === 'SHOCK_QA' && '突袭追问'}
+            {stage === 'SHOCK_QA' &&
+              (qaQueue.length > 1 ? `突袭追问 (${qaIndex + 1}/${qaQueue.length})` : '突袭追问')}
             {stage === 'REVIEW' && '极速复盘'}
             {stage === 'RETRY_2' && `同题重讲 Try 2 (${retryLang.toUpperCase()})`}
-            {stage === 'DELTA' && '对比与归档'}
+            {stage === 'DELTA' && (roundKind === 'placement' ? '跳级评估' : '结算与归档')}
           </span>
+          {isBoss && (
+            <span className="rounded border border-warn-red/50 bg-warn-red/15 px-1.5 py-0.5 text-[10px] font-semibold text-warn-red">
+              Boss 关
+            </span>
+          )}
+          {prompt.isWeakReview && (
+            <span className="rounded border border-warn-amber/50 bg-warn-amber/15 px-1.5 py-0.5 text-[10px] font-medium text-warn-amber">
+              弱项复习
+            </span>
+          )}
           {cameraFallbackNotice && (
             <button
               type="button"
@@ -1151,7 +1489,7 @@ export const DrillRoom: React.FC = () => {
         </button>
       </div>
 
-      {/* Camera PiP preview (always mounted with playsInline muted autoPlay when enabled) */}
+      {/* Camera PiP */}
       {hasVideoTrack && settings.cameraEnabled && (
         <video
           ref={videoRef}
@@ -1162,7 +1500,6 @@ export const DrillRoom: React.FC = () => {
         />
       )}
 
-      {/* Main Stage Content */}
       <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col px-4 pb-8 pt-2">
         {/* 1. CALIBRATE */}
         {stage === 'CALIBRATE' && (
@@ -1177,77 +1514,138 @@ export const DrillRoom: React.FC = () => {
 
         {/* 2. PREP */}
         {stage === 'PREP' && !isPpt && (
-          <div className="flex flex-1 flex-col justify-center gap-5">
+          <div className="flex flex-1 flex-col justify-center gap-4">
             <div className="flex items-center justify-between">
               <div className="tabular-nums text-5xl font-bold text-accent">
                 {remainSec}
                 <span className="ml-1 text-xl font-medium text-text-muted">s</span>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setPrompt((prev) => pickRandomPrompt(promptPool, prev.id));
-                  setConclusion('');
-                  setKeywords(['', '', '']);
-                  setSkeletonWarn(null);
-                  setRemainSec(settings.prepSeconds);
-                }}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-border-sub bg-bg-card px-3 text-xs font-medium text-text-main transition hover:border-accent"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>换一题</span>
-              </button>
+              {!isBoss && roundKind !== 'placement' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextP = drawNextPrompt(prompt.topicId, false);
+                    setPrompt(nextP);
+                    setClozeText((baseLang === 'en' ? nextP.clozeEn : nextP.clozeZh) ?? '');
+                    setConclusion('');
+                    setKeywords(['', '', '']);
+                    setSkeletonWarn(null);
+                    setRemainSec(effectiveCfg.prepSeconds);
+                  }}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-border-sub bg-bg-card px-3 text-xs font-medium text-text-main transition hover:border-accent"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>换一题</span>
+                </button>
+              )}
             </div>
 
+            {/* Stage 1 round hint */}
+            {roundKind === 'stage' && roundStageNum === 1 && (
+              <div className="rounded-lg border border-accent/30 bg-accent/10 px-3.5 py-2 text-xs text-accent">
+                {stagePassNum < 2
+                  ? '本轮重点：观点 + 1 个具体例子'
+                  : '本轮重点：补全 观点 / 原因 / 例子 / 总结 4 段'}
+              </div>
+            )}
+
+            {/* Slot & Archetype Badges */}
+            <div className="flex flex-wrap gap-1.5">
+              <span className="rounded border border-border-sub bg-bg-card px-2 py-0.5 text-[11px] text-accent">
+                {ARCHETYPE_LABELS[prompt.archetype]}
+              </span>
+              {prompt.audienceZh && (
+                <span className="rounded border border-border-sub bg-bg-card px-2 py-0.5 text-[11px] text-text-main">
+                  听众：{baseLang === 'en' ? prompt.audienceEn : prompt.audienceZh}
+                </span>
+              )}
+              {prompt.constraintZh && (
+                <span className="rounded border border-warn-amber/40 bg-warn-amber/10 px-2 py-0.5 text-[11px] text-warn-amber">
+                  {baseLang === 'en' ? prompt.constraintEn : prompt.constraintZh}
+                </span>
+              )}
+              {prompt.wordPair && (
+                <span className="rounded border border-accent/40 bg-accent/10 px-2 py-0.5 text-[11px] text-accent">
+                  双词：{baseLang === 'en' ? prompt.wordPair.en : prompt.wordPair.zh}
+                </span>
+              )}
+            </div>
+
+            {/* Prompt Card */}
             <div className="rounded-xl border border-border-sub bg-bg-card p-5">
               <h2 className="text-lg font-semibold leading-snug text-text-main sm:text-xl">
-                {isBilingual || selectedLang === 'zh' ? prompt.titleZh : prompt.titleEn}
+                {isBilingual || baseLang === 'zh' ? prompt.titleZh : prompt.titleEn}
               </h2>
               {isBilingual && (
                 <p className="mt-2 text-xs text-text-muted">{prompt.titleEn}</p>
               )}
-            </div>
-
-            <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-4">
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-text-muted">
-                  1 句核心结论（{isBilingual || selectedLang === 'zh' ? '最多 18 字' : '最多 15 词'}）
-                </label>
-                <input
-                  type="text"
-                  value={conclusion}
-                  onChange={(ev) => handleConclusionChange(ev.target.value)}
-                  placeholder={
-                    isBilingual || selectedLang === 'zh'
-                      ? '直接写下结论骨架…'
-                      : 'Write your one-line claim...'
-                  }
-                  className="h-11 w-full rounded-lg border border-border-sub bg-bg-main px-3.5 text-sm text-text-main outline-none focus:border-accent"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-text-muted">
-                  3 个关键词（{isBilingual || selectedLang === 'zh' ? '每词最多 8 字' : '每词最多 3 词'}）
-                </label>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  {([0, 1, 2] as const).map((i) => (
-                    <input
-                      key={i}
-                      type="text"
-                      value={keywords[i]}
-                      onChange={(ev) => handleKeywordChange(i, ev.target.value)}
-                      placeholder={`关键词 ${i + 1}`}
-                      className="h-10 rounded-lg border border-border-sub bg-bg-main px-3 text-sm text-text-main outline-none focus:border-accent"
-                    />
-                  ))}
+              {((baseLang === 'en' ? prompt.forbiddenEn : prompt.forbiddenZh) ?? []).length > 0 && (
+                <div className="mt-3 text-[11px] text-warn-red">
+                  禁词提醒：{((baseLang === 'en' ? prompt.forbiddenEn : prompt.forbiddenZh) ?? []).join(' / ')}
                 </div>
-              </div>
-
-              {skeletonWarn && (
-                <div className="text-xs font-medium text-warn-red">{skeletonWarn}</div>
               )}
             </div>
+
+            {/* Stage 0 Cloze Frame Card */}
+            {effectiveCfg.showCloze ? (
+              <div className="space-y-2.5 rounded-xl border border-accent/40 bg-bg-card p-4">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-accent">破冰半填空句型卡（照着念即可开声）</span>
+                  <button
+                    type="button"
+                    onClick={() => setClozeText(pickClozeFrame(baseLang, clozeText))}
+                    className="inline-flex items-center gap-1 text-[11px] text-text-muted hover:text-text-main"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>换一句</span>
+                  </button>
+                </div>
+                <div className="rounded-lg border border-border-sub bg-bg-main px-4 py-3 text-base font-medium leading-relaxed text-text-main">
+                  {clozeText || pickClozeFrame(baseLang)}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-4">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-muted">
+                    1 句核心结论（{isBilingual || baseLang === 'zh' ? '最多 18 字' : '最多 15 词'}）
+                  </label>
+                  <input
+                    type="text"
+                    value={conclusion}
+                    onChange={(ev) => handleConclusionChange(ev.target.value)}
+                    placeholder={
+                      isBilingual || baseLang === 'zh'
+                        ? '直接写下结论骨架…'
+                        : 'Write your one-line claim...'
+                    }
+                    className="h-11 w-full rounded-lg border border-border-sub bg-bg-main px-3.5 text-sm text-text-main outline-none focus:border-accent"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-muted">
+                    3 个关键词（{isBilingual || baseLang === 'zh' ? '每词最多 8 字' : '每词最多 3 词'}）
+                  </label>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    {([0, 1, 2] as const).map((i) => (
+                      <input
+                        key={i}
+                        type="text"
+                        value={keywords[i]}
+                        onChange={(ev) => handleKeywordChange(i, ev.target.value)}
+                        placeholder={`关键词 ${i + 1}`}
+                        className="h-10 rounded-lg border border-border-sub bg-bg-main px-3 text-sm text-text-main outline-none focus:border-accent"
+                      />
+                    ))}
+                  </div>
+                </div>
+
+                {skeletonWarn && (
+                  <div className="text-xs font-medium text-warn-red">{skeletonWarn}</div>
+                )}
+              </div>
+            )}
 
             <button
               type="button"
@@ -1402,16 +1800,14 @@ export const DrillRoom: React.FC = () => {
         )}
 
         {/* 3. SPEAK_1 / SPEAK_EN / RETRY_2 */}
-        {(stage === 'SPEAK_1' || stage === 'SPEAK_EN' || stage === 'RETRY_2') && (
+        {isSpeakingBody && (
           <div className="flex flex-1 flex-col justify-between gap-4">
-            {/* Top Goal Banner for Retry 2 */}
             {stage === 'RETRY_2' && goalNote.trim() && (
               <div className="rounded-xl border border-accent bg-accent/15 px-4 py-2.5 text-center text-sm font-semibold text-text-main">
                 唯一改进目标：{goalNote}
               </div>
             )}
 
-            {/* Big Studio Countdown */}
             <div className="flex flex-col items-center pt-2 text-center">
               <div className="tabular-nums text-7xl font-bold tracking-tight text-text-main sm:text-8xl">
                 {remainSec}
@@ -1433,7 +1829,6 @@ export const DrillRoom: React.FC = () => {
                 </div>
               )}
 
-              {/* Minimal live volume meter */}
               <div className="mt-4 h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-bg-card">
                 <div
                   className={`h-full transition-all duration-150 ${
@@ -1448,42 +1843,71 @@ export const DrillRoom: React.FC = () => {
               </div>
             </div>
 
-            {/* Title (always crisp) + Conclusion/Keywords (blur after 10s if enabled) */}
-            <div className="space-y-4 rounded-xl border border-border-sub bg-bg-card p-5 text-center">
+            {/* Prompt & Cues */}
+            <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-5 text-center">
               <h2 className="text-lg font-semibold leading-snug text-text-main sm:text-xl">
                 {activeTitle}
               </h2>
 
-              {(activeConclusion || activeKeywords.some((k) => k.trim())) && (
-                <div className={shouldBlurCues ? 'cue-blur-active' : 'cue-blur-clear'}>
-                  {activeConclusion && (
-                    <p className="text-base font-medium text-text-main">{activeConclusion}</p>
+              {/* Quiet slot badges during speak */}
+              {!hideCuesCompletely && (activeAudience || activeConstraint) && (
+                <div className="flex flex-wrap justify-center gap-1.5 text-[11px]">
+                  {activeAudience && (
+                    <span className="rounded border border-border-sub bg-bg-main px-2 py-0.5 text-text-muted">
+                      听众：{activeAudience}
+                    </span>
                   )}
-                  {activeKeywords.some((k) => k.trim()) && (
-                    <div className="mt-3 flex flex-wrap justify-center gap-2">
-                      {activeKeywords.filter(Boolean).map((kw, i) => (
-                        <span
-                          key={i}
-                          className="rounded-full border border-border-sub bg-bg-main px-3 py-1 text-sm text-text-muted"
-                        >
-                          {kw}
-                        </span>
-                      ))}
-                    </div>
+                  {activeConstraint && (
+                    <span className="rounded border border-warn-amber/30 bg-warn-amber/10 px-2 py-0.5 text-warn-amber">
+                      {activeConstraint}
+                    </span>
                   )}
                 </div>
               )}
+
+              {activeForbidden && activeForbidden.length > 0 && (
+                <div className="text-[11px] font-medium text-warn-red">
+                  禁词：{activeForbidden.join(' / ')}
+                </div>
+              )}
+
+              {effectiveCfg.showCloze && clozeText && !hideCuesCompletely && (
+                <div className="rounded-lg border border-accent/30 bg-bg-main px-3 py-2.5 text-sm font-medium text-text-main">
+                  {clozeText}
+                </div>
+              )}
+
+              {!hideCuesCompletely &&
+                (activeConclusion || activeKeywords.some((k) => k.trim())) && (
+                  <div className={shouldBlurCues ? 'cue-blur-active' : 'cue-blur-clear'}>
+                    {activeConclusion && (
+                      <p className="text-base font-medium text-text-main">{activeConclusion}</p>
+                    )}
+                    {activeKeywords.some((k) => k.trim()) && (
+                      <div className="mt-3 flex flex-wrap justify-center gap-2">
+                        {activeKeywords.filter(Boolean).map((kw, i) => (
+                          <span
+                            key={i}
+                            className="rounded-full border border-border-sub bg-bg-main px-3 py-1 text-sm text-text-muted"
+                          >
+                            {kw}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
             </div>
 
-            {/* PPT collapsible transition helper */}
-            {isPpt && (
+            {/* Collapsible Signposts / PPT Transitions (hidden in Stage 0 & Stage 5) */}
+            {effectiveCfg.showSignposts && (
               <div className="rounded-xl border border-border-sub bg-bg-card">
                 <button
                   type="button"
                   onClick={() => setTransitionOpen((v) => !v)}
                   className="flex w-full items-center justify-between px-3.5 py-2 text-xs text-text-muted"
                 >
-                  <span>转场句提示</span>
+                  <span>{isPpt ? 'PPT 转场句提示' : '路标句提示'}</span>
                   {transitionOpen ? (
                     <ChevronUp className="h-3.5 w-3.5" />
                   ) : (
@@ -1492,45 +1916,51 @@ export const DrillRoom: React.FC = () => {
                 </button>
                 {transitionOpen && (
                   <div className="flex flex-wrap gap-1.5 border-t border-border-sub p-3">
-                    {SIGNPOSTS.categories
-                      .filter((c) => c.id === 'contrast' || c.id === 'example' || c.id === 'close')
-                      .flatMap((c) => (activeSpeakLang === 'en' ? c.en.slice(0, 2) : c.zh.slice(0, 2)))
-                      .map((phrase, idx) => (
-                        <span
-                          key={idx}
-                          className="rounded border border-border-sub bg-bg-main px-2 py-1 text-xs text-text-muted"
-                        >
-                          {phrase}
-                        </span>
-                      ))}
+                    {(isPpt
+                      ? getPptTransitions(activeSpeakLang)
+                      : SIGNPOSTS.categories
+                          .filter((c) => c.id === 'contrast' || c.id === 'example' || c.id === 'close')
+                          .flatMap((c) => (activeSpeakLang === 'en' ? c.en.slice(0, 2) : c.zh.slice(0, 2)))
+                    ).map((phrase, idx) => (
+                      <span
+                        key={idx}
+                        className="rounded border border-border-sub bg-bg-main px-2 py-1 text-xs text-text-muted"
+                      >
+                        {phrase}
+                      </span>
+                    ))}
                   </div>
                 )}
               </div>
             )}
 
-            {/* Bottom 4-segment PREP progress lights */}
-            <div className="grid grid-cols-4 gap-2 pt-2">
-              {PREP_LIGHTS.map((seg) => {
-                const active = progressRatio >= seg.start && progressRatio < seg.end;
-                const passed = progressRatio >= seg.end;
-                return (
-                  <div
-                    key={seg.labelEn}
-                    className={`rounded-lg border px-2 py-2.5 text-center transition ${
-                      active
-                        ? 'border-accent bg-accent/15 text-text-main'
-                        : passed
-                          ? 'border-border-sub bg-bg-card text-text-muted/60'
-                          : 'border-border-sub bg-bg-card/40 text-text-muted'
-                    }`}
-                  >
-                    <div className="text-xs font-semibold">
-                      {seg.labelZh} / {seg.labelEn}
+            {/* PREP 4-segment lights (hidden in Stage 0 & Stage 5) */}
+            {effectiveCfg.showPrepLights ? (
+              <div className="grid grid-cols-4 gap-2 pt-2">
+                {PREP_LIGHTS.map((seg) => {
+                  const active = progressRatio >= seg.start && progressRatio < seg.end;
+                  const passed = progressRatio >= seg.end;
+                  return (
+                    <div
+                      key={seg.labelEn}
+                      className={`rounded-lg border px-2 py-2.5 text-center transition ${
+                        active
+                          ? 'border-accent bg-accent/15 text-text-main'
+                          : passed
+                            ? 'border-border-sub bg-bg-card text-text-muted/60'
+                            : 'border-border-sub bg-bg-card/40 text-text-muted'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">
+                        {seg.labelZh} / {seg.labelEn}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="h-2" />
+            )}
 
             {recordingError && (
               <div className="text-center text-xs text-warn-red">{recordingError}</div>
@@ -1538,7 +1968,7 @@ export const DrillRoom: React.FC = () => {
           </div>
         )}
 
-        {/* 4. BRIDGE (bilingual_switch only) */}
+        {/* 4. BRIDGE */}
         {stage === 'BRIDGE' && (
           <div className="flex flex-1 flex-col justify-center gap-5">
             <div className="text-center">
@@ -1579,7 +2009,6 @@ export const DrillRoom: React.FC = () => {
               </div>
             </div>
 
-            {/* Expandable English signposts */}
             <div className="rounded-xl border border-border-sub bg-bg-card">
               <button
                 type="button"
@@ -1618,11 +2047,15 @@ export const DrillRoom: React.FC = () => {
           </div>
         )}
 
-        {/* 5. SHOCK_QA */}
+        {/* 5. SHOCK_QA (0/1/2 follow-ups) */}
         {stage === 'SHOCK_QA' && (
           <div className="flex flex-1 flex-col items-center justify-center gap-6 text-center">
             <div className="inline-flex items-center gap-1.5 rounded-full border border-warn-amber/50 bg-warn-amber/10 px-3 py-1 text-xs font-medium text-warn-amber">
-              {qaPhase === 'countdown' ? `${qaIceSec} 秒破冰倒计时` : '突袭追问录音中'}
+              {qaPhase === 'countdown'
+                ? `${qaIceSec} 秒破冰倒计时`
+                : qaQueue.length > 1
+                  ? `突袭追问 ${qaIndex + 1}/${qaQueue.length} 录音中`
+                  : '突袭追问录音中'}
             </div>
 
             <div className="tabular-nums text-7xl font-bold text-text-main">
@@ -1632,7 +2065,7 @@ export const DrillRoom: React.FC = () => {
 
             <div className="w-full rounded-xl border border-border-sub bg-bg-card p-6">
               <p className="text-lg font-semibold leading-relaxed text-text-main sm:text-xl">
-                {followUpText}
+                {currentFollowUpText}
               </p>
             </div>
 
@@ -1655,60 +2088,57 @@ export const DrillRoom: React.FC = () => {
 
         {/* 6. REVIEW */}
         {stage === 'REVIEW' && (() => {
-          const tabs: ('try1' | 'bridge_en' | 'qa')[] = isBilingual
-            ? ['try1', 'bridge_en', 'qa']
-            : ['try1', 'qa'];
-          const currentTab: 'try1' | 'bridge_en' | 'qa' = captured[reviewTab]
+          const availableTabs: AttemptPhaseKey[] = (
+            ['try1', 'bridge_en', 'qa1', 'qa2'] as AttemptPhaseKey[]
+          ).filter((k) => Boolean(captured[k]));
+          const currentTab: AttemptPhaseKey = captured[reviewTab]
             ? reviewTab
-            : captured.try1
-              ? 'try1'
-              : captured.bridge_en
-                ? 'bridge_en'
-                : 'qa';
+            : availableTabs[0] ?? 'try1';
           const item = captured[currentTab];
-          const tabLabels: Record<'try1' | 'bridge_en' | 'qa', string> = {
+          const tabLabels: Record<AttemptPhaseKey, string> = {
             try1: isBilingual ? 'Try 1 (中文)' : 'Try 1',
             bridge_en: 'English',
+            qa1: qaQueue.length > 1 ? '追问 1' : '突袭追问 QA',
+            qa2: '追问 2',
             qa: '突袭追问 QA',
-          };
+            try2: 'Try 2',
+          } as Record<AttemptPhaseKey, string>;
+
           const phaseLoading = Boolean(aiLoading[currentTab]);
           const phaseError = aiError[currentTab];
           const reviewPromptTitle =
-            currentTab === 'qa'
-              ? followUpText || prompt.titleZh
-              : isPpt && slides[0]?.title.trim()
-                ? `PPT: ${slides.map((s) => s.title.trim() || '未命名').join(' / ')}`
-                : isBilingual || selectedLang === 'zh'
-                  ? prompt.titleZh
-                  : prompt.titleEn;
+            currentTab === 'qa1'
+              ? qaQueue[0] || prompt.titleZh
+              : currentTab === 'qa2'
+                ? qaQueue[1] || prompt.titleZh
+                : isPpt && slides[0]?.title.trim()
+                  ? `PPT: ${slides.map((s) => s.title.trim() || '未命名').join(' / ')}`
+                  : isBilingual || baseLang === 'zh'
+                    ? prompt.titleZh
+                    : prompt.titleEn;
 
           return (
             <div className="flex flex-1 flex-col gap-4 pb-6">
-              {/* Concise prompt header */}
               <div className="rounded-xl border border-border-sub bg-bg-card px-4 py-2.5 text-xs text-text-muted">
                 <span className="mr-1.5 text-accent">原题：</span>
                 <span className="text-text-main">{reviewPromptTitle}</span>
               </div>
 
-              {/* Attempt Tabs */}
               <div className="flex flex-wrap gap-2">
-                {tabs.map((t) => {
-                  if (!captured[t]) return null;
-                  return (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => setReviewTab(t)}
-                      className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-                        currentTab === t
-                          ? 'border-accent bg-accent/15 text-accent'
-                          : 'border-border-sub bg-bg-card text-text-muted hover:text-text-main'
-                      }`}
-                    >
-                      {tabLabels[t]}
-                    </button>
-                  );
-                })}
+                {availableTabs.map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setReviewTab(t)}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                      currentTab === t
+                        ? 'border-accent bg-accent/15 text-accent'
+                        : 'border-border-sub bg-bg-card text-text-muted hover:text-text-main'
+                    }`}
+                  >
+                    {tabLabels[t]}
+                  </button>
+                ))}
               </div>
 
               {item && (
@@ -1725,7 +2155,6 @@ export const DrillRoom: React.FC = () => {
                     label={tabLabels[currentTab]}
                   />
 
-                  {/* 4 Basic Metrics */}
                   <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                     <div className="rounded-xl border border-border-sub bg-bg-card p-3">
                       <div className="text-[11px] text-text-muted">开题延迟 TTFT</div>
@@ -1755,7 +2184,41 @@ export const DrillRoom: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* In-app AI Diagnosis Summary Table */}
+                  {/* PREP 4-item self-check */}
+                  <div className="rounded-xl border border-border-sub bg-bg-card p-3.5">
+                    <div className="mb-2 text-xs font-semibold text-text-main">
+                      PREP 4 项自检{roundKind === 'stage' && roundStageNum === 1 ? '（Stage 1 至少勾 3 项）' : ''}
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      {([
+                        ['point', '观点 Point'],
+                        ['reason', '原因 Reason'],
+                        ['example', '例子 Example'],
+                        ['summary', '总结 Summary'],
+                      ] as const).map(([key, label]) => (
+                        <label
+                          key={key}
+                          className={`flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-2 text-xs transition ${
+                            prepSelfCheck[key]
+                              ? 'border-good/50 bg-good/10 text-good'
+                              : 'border-border-sub bg-bg-main text-text-muted'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={prepSelfCheck[key]}
+                            onChange={(ev) =>
+                              setPrepSelfCheck((prev) => ({ ...prev, [key]: ev.target.checked }))
+                            }
+                            className="h-3.5 w-3.5 accent-[#22C55E]"
+                          />
+                          <span>{label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* In-app AI Coach Summary Table */}
                   <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
@@ -1861,76 +2324,101 @@ export const DrillRoom: React.FC = () => {
                 </>
               )}
 
-              {/* Single improvement goal (required to unlock Retry 2) */}
-              <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-text-main">
-                    本轮唯一改进目标
-                  </span>
-                  <span className="tabular-nums text-xs text-text-muted">
-                    {goalNote.length} / 20
-                  </span>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {GOAL_CHIPS.map((chip) => (
-                    <button
-                      key={chip}
-                      type="button"
-                      onClick={() => setGoalNote(chip.slice(0, 20))}
-                      className={`rounded-full border px-2.5 py-1 text-xs transition ${
-                        goalNote === chip
-                          ? 'border-accent bg-accent/15 text-accent'
-                          : 'border-border-sub bg-bg-main text-text-muted hover:text-text-main'
-                      }`}
-                    >
-                      {chip}
-                    </button>
-                  ))}
-                </div>
-                <input
-                  type="text"
-                  maxLength={20}
-                  value={goalNote}
-                  onChange={(ev) => setGoalNote(ev.target.value.slice(0, 20))}
-                  placeholder="自填不超过 20 字…"
-                  className="h-10 w-full rounded-lg border border-border-sub bg-bg-main px-3 text-sm text-text-main outline-none focus:border-accent"
-                />
-
-                {isBilingual && (
-                  <div className="flex items-center gap-2 pt-1 text-xs text-text-muted">
-                    <span>Try 2 重讲语言：</span>
-                    {(['en', 'zh'] as LangCode[]).map((code) => (
+              {/* Improvement Goal (required if requireRetry2, optional otherwise) */}
+              {roundKind !== 'placement' && (
+                <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-4">
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-semibold text-text-main">
+                      本轮唯一改进目标{effectiveCfg.requireRetry2 ? '（必选）' : '（可选）'}
+                    </span>
+                    <span className="tabular-nums text-xs text-text-muted">
+                      {goalNote.length} / 20
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {GOAL_CHIPS.map((chip) => (
                       <button
-                        key={code}
+                        key={chip}
                         type="button"
-                        onClick={() => setRetryLang(code)}
-                        className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
-                          retryLang === code
+                        onClick={() => setGoalNote(chip.slice(0, 20))}
+                        className={`rounded-full border px-2.5 py-1 text-xs transition ${
+                          goalNote === chip
                             ? 'border-accent bg-accent/15 text-accent'
-                            : 'border-border-sub bg-bg-main text-text-muted'
+                            : 'border-border-sub bg-bg-main text-text-muted hover:text-text-main'
                         }`}
                       >
-                        {code === 'en' ? 'English（默认）' : '中文'}
+                        {chip}
                       </button>
                     ))}
                   </div>
-                )}
-              </div>
+                  <input
+                    type="text"
+                    maxLength={20}
+                    value={goalNote}
+                    onChange={(ev) => setGoalNote(ev.target.value.slice(0, 20))}
+                    placeholder="自填不超过 20 字…"
+                    className="h-10 w-full rounded-lg border border-border-sub bg-bg-main px-3 text-sm text-text-main outline-none focus:border-accent"
+                  />
 
-              <button
-                type="button"
-                disabled={!goalNote.trim()}
-                onClick={() => setStage('RETRY_2')}
-                className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-accent px-5 text-sm font-semibold text-white transition hover:brightness-110 disabled:opacity-40"
-              >
-                <span>同题重讲 Try 2</span>
-                <ArrowRight className="h-4 w-4" />
-              </button>
+                  {isBilingual && (
+                    <div className="flex items-center gap-2 pt-1 text-xs text-text-muted">
+                      <span>Try 2 重讲语言：</span>
+                      {(['en', 'zh'] as LangCode[]).map((code) => (
+                        <button
+                          key={code}
+                          type="button"
+                          onClick={() => setRetryLang(code)}
+                          className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                            retryLang === code
+                              ? 'border-accent bg-accent/15 text-accent'
+                              : 'border-border-sub bg-bg-main text-text-muted'
+                          }`}
+                        >
+                          {code === 'en' ? 'English（默认）' : '中文'}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* CTAs */}
+              {effectiveCfg.requireRetry2 ? (
+                <button
+                  type="button"
+                  disabled={!goalNote.trim()}
+                  onClick={() => setStage('RETRY_2')}
+                  className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-accent px-5 text-sm font-semibold text-white transition hover:brightness-110 disabled:opacity-40"
+                >
+                  <span>同题重讲 Try 2</span>
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              ) : (
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <button
+                    type="button"
+                    onClick={() => setStage('DELTA')}
+                    className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-accent px-5 text-sm font-semibold text-white transition hover:brightness-110"
+                  >
+                    <span>{roundKind === 'placement' ? '查看跳级评估' : '完成本轮看结果'}</span>
+                    <ArrowRight className="h-4 w-4" />
+                  </button>
+                  {roundKind !== 'placement' && (
+                    <button
+                      type="button"
+                      onClick={() => setStage('RETRY_2')}
+                      className="inline-flex h-12 items-center justify-center rounded-xl border border-border-sub bg-bg-card px-5 text-sm font-medium text-text-main transition hover:border-accent"
+                    >
+                      再练一遍 (Try 2)
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           );
         })()}
 
-        {/* 7. DELTA */}
+        {/* 7. DELTA / SETTLEMENT */}
         {stage === 'DELTA' && (() => {
           const baseKey: 'bridge_en' | 'try1' =
             isBilingual && captured.bridge_en && deltaCompareBase === 'bridge_en'
@@ -1941,7 +2429,108 @@ export const DrillRoom: React.FC = () => {
 
           return (
             <div className="flex flex-1 flex-col gap-4 pb-6">
-              {isBilingual && captured.bridge_en && captured.try1 && (
+              {/* Placement Test Result Card */}
+              {roundKind === 'placement' && placementResult && (
+                <div className="space-y-3 rounded-xl border border-accent bg-accent/10 p-5">
+                  <div className="flex items-center gap-2 text-accent">
+                    <Compass className="h-5 w-5" />
+                    <span className="text-base font-bold">
+                      推荐起始阶段：Stage {placementResult.unlockedStage} ·{' '}
+                      {getStageConfig(placementResult.unlockedStage).title}
+                    </span>
+                  </div>
+                  <p className="text-xs leading-relaxed text-text-main">
+                    {placementResult.reason}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      completePlacement(placementResult.unlockedStage);
+                      handleConfirmExit();
+                    }}
+                    className="h-11 w-full rounded-xl bg-accent text-sm font-semibold text-white transition hover:brightness-110"
+                  >
+                    确认并解锁 Stage {placementResult.unlockedStage}
+                  </button>
+                </div>
+              )}
+
+              {/* Stage Gate Settlement Banner */}
+              {roundKind === 'stage' && gateResult && (
+                <div
+                  className={`space-y-2 rounded-xl border p-4 ${
+                    gateResult.passed
+                      ? 'border-good/50 bg-good/10'
+                      : 'border-warn-amber/50 bg-warn-amber/10'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`text-sm font-semibold ${
+                        gateResult.passed ? 'text-good' : 'text-warn-amber'
+                      }`}
+                    >
+                      {gateResult.unlockedNextStage !== undefined
+                        ? `达标 · 已解锁 Stage ${gateResult.unlockedNextStage}`
+                        : gateResult.passed
+                          ? stageCfg.requiredPasses > 0
+                            ? `本轮达标 · 进度 ${Math.min(
+                                gateResult.newPassCount ?? 0,
+                                stageCfg.requiredPasses,
+                              )}/${stageCfg.requiredPasses}`
+                            : '本轮已完成（独立实战）'
+                          : '本轮暂未达标'}
+                    </span>
+                    {roundStageNum === 2 && !gateResult.passed && (
+                      <span className="text-[11px] text-text-muted">连续计数已归零</span>
+                    )}
+                  </div>
+                  {!gateResult.passed && gateResult.reasons.length > 0 && (
+                    <ul className="list-disc space-y-0.5 pl-4 text-xs text-text-main">
+                      {gateResult.reasons.map((r, i) => (
+                        <li key={i}>{r}</li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {/* Anti-frustration fallback after 2 consecutive fails */}
+                  {!gateResult.passed &&
+                    (gateResult.consecutiveFails ?? 0) >= 2 &&
+                    roundStageNum > 0 && (
+                      <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-border-sub/50 pt-2.5">
+                        <span className="text-[11px] text-text-muted">
+                          连续 {gateResult.consecutiveFails} 轮卡住，可以先调整节奏：
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            restartRound({
+                              stageNum: (roundStageNum - 1) as 0 | 1 | 2 | 3 | 4 | 5,
+                              forceWeak: true,
+                            })
+                          }
+                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-border-sub bg-bg-card px-2.5 text-[11px] text-text-main hover:border-accent"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>先回 Stage {roundStageNum - 1} 刷 1 道弱项复习题</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            restartRound({
+                              stageNum: (roundStageNum - 1) as 0 | 1 | 2 | 3 | 4 | 5,
+                            })
+                          }
+                          className="inline-flex h-7 items-center rounded-lg border border-border-sub bg-bg-card px-2.5 text-[11px] text-text-muted hover:text-text-main"
+                        >
+                          临时降一档练习
+                        </button>
+                      </div>
+                    )}
+                </div>
+              )}
+
+              {isBilingual && captured.bridge_en && captured.try1 && retryItem && (
                 <div className="flex items-center gap-2 text-xs text-text-muted">
                   <span>对比基准：</span>
                   <button
@@ -1969,17 +2558,45 @@ export const DrillRoom: React.FC = () => {
                 </div>
               )}
 
-              {baseItem && retryItem && (
+              {baseItem && retryItem ? (
                 <DeltaCard
                   baseline={baseItem.record.metrics}
                   retry={retryItem.record.metrics}
                   baselineLabel={baseKey === 'bridge_en' ? 'English 首遍' : 'Try 1'}
                   retryLabel="Try 2"
                 />
+              ) : (
+                baseItem && (
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    <div className="rounded-xl border border-border-sub bg-bg-card p-3">
+                      <div className="text-[11px] text-text-muted">开题延迟 TTFT</div>
+                      <div className="tabular-nums mt-1 text-xl font-bold text-text-main">
+                        {baseItem.record.metrics.ttftSec.toFixed(1)}s
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-border-sub bg-bg-card p-3">
+                      <div className="text-[11px] text-text-muted">有效说话占比</div>
+                      <div className="tabular-nums mt-1 text-xl font-bold text-text-main">
+                        {Math.round(baseItem.record.metrics.speakingRatio * 100)}%
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-border-sub bg-bg-card p-3">
+                      <div className="text-[11px] text-text-muted">最长静音</div>
+                      <div className="tabular-nums mt-1 text-xl font-bold text-text-main">
+                        {(baseItem.record.metrics.maxPauseSec ?? 0).toFixed(1)}s
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-border-sub bg-bg-card p-3">
+                      <div className="text-[11px] text-text-muted">水词密度 / 分</div>
+                      <div className="tabular-nums mt-1 text-xl font-bold text-warn-amber">
+                        {baseItem.record.metrics.fillerPerMin.toFixed(1)}
+                      </div>
+                    </div>
+                  </div>
+                )
               )}
 
-              {/* Side-by-side playback & live Try 2 filler tagging */}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className={`grid grid-cols-1 gap-3 ${retryItem ? 'sm:grid-cols-2' : ''}`}>
                 {baseItem && (
                   <TimelineHeatmap
                     rmsTimeline={baseItem.record.metrics.rmsTimeline}
@@ -2009,7 +2626,6 @@ export const DrillRoom: React.FC = () => {
                 )}
               </div>
 
-              {/* Try 2 AI Coach summary card */}
               {retryItem && isAiConfigured && (
                 <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-4">
                   <div className="flex items-center justify-between gap-2">
@@ -2047,11 +2663,22 @@ export const DrillRoom: React.FC = () => {
               <div className="mt-2 flex flex-col gap-2 sm:flex-row">
                 <button
                   type="button"
-                  onClick={handleStartAnother}
+                  onClick={() =>
+                    restartRound({
+                      stageNum:
+                        gateResult?.unlockedNextStage !== undefined
+                          ? (gateResult.unlockedNextStage as 0 | 1 | 2 | 3 | 4 | 5)
+                          : roundStageNum,
+                    })
+                  }
                   className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-accent text-sm font-semibold text-white transition hover:brightness-110"
                 >
                   <RefreshCw className="h-4 w-4" />
-                  <span>再来一题</span>
+                  <span>
+                    {gateResult?.unlockedNextStage !== undefined
+                      ? `进入 Stage ${gateResult.unlockedNextStage}`
+                      : '再来一题'}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -2066,7 +2693,7 @@ export const DrillRoom: React.FC = () => {
         })()}
       </main>
 
-      {/* Exit 2-step confirmation modal (during speaking stages) */}
+      {/* Exit confirmation modal */}
       {exitModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
           <div className="w-full max-w-xs space-y-4 rounded-xl border border-border-sub bg-bg-card p-5">
@@ -2094,7 +2721,7 @@ export const DrillRoom: React.FC = () => {
         </div>
       )}
 
-      {/* Interruption / Permission Lost Modal */}
+      {/* Interruption modal */}
       {interruptReason && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
           <div className="w-full max-w-sm space-y-4 rounded-xl border border-warn-red/50 bg-bg-card p-5">

@@ -35,7 +35,8 @@ export interface AttemptMetrics {
   ttftSec: number;             // 倒计时归零到首次有效出声的秒数
   speakingRatio: number;       // 0 ~ 1
   longPauseCount: number;      // >= 2s 停顿次数
-  fillerCount: number;         // V1 手动打标次数
+  maxPauseSec?: number;        // 最长单次静音秒数
+  fillerCount: number;         // V1 手动打标次数 / AI 自动统计次数
   fillerTimestamps: number[];  // 打标秒数位置
   fillerPerMin: number;
   pauses: PauseSegment[];
@@ -61,12 +62,13 @@ export interface AiFeedback {
 export interface AttemptRecord {
   id: string;
   lang: LangCode;
-  phase: 'try1' | 'bridge_en' | 'qa' | 'try2';
+  phase: 'try1' | 'bridge_en' | 'qa' | 'qa1' | 'qa2' | 'try2';
   audioBlobId?: string;
   keywords: string[];
   conclusionLine?: string;
   metrics: AttemptMetrics;
   aiFeedback?: AiFeedback;
+  prepSelfCheck?: PrepCheckState;
   createdAt: number;
 }
 
@@ -78,6 +80,12 @@ export interface DrillSession {
   goalNote: string;
   attempts: AttemptRecord[];
   createdAt: number;
+  stageOrigin?: 0 | 1 | 2 | 3 | 4 | 5 | 'placement';
+  comboKey?: string;
+  topicId?: string;
+  constraintLabel?: string;
+  isBoss?: boolean;
+  stagePassed?: boolean;
 }
 
 export interface AppSettings {
@@ -120,3 +128,119 @@ export type MediaErrorKind =
   | 'NotFoundError'
   | 'Unsupported'
   | 'Unknown';
+
+export type Archetype = 'choice' | 'explain' | 'story' | 'rescue' | 'word_pair';
+
+export interface TopicTemplate {
+  id: string;
+  category: PromptCategory;
+  tags: string[];
+  archetype: Archetype;
+  zh: string;
+  en: string;
+  followUpsZh: string[];
+  followUpsEn: string[];
+  isCustom?: boolean;
+}
+
+export interface AudienceSlot {
+  id: string;
+  tags: string[];
+  zh: string;
+  en: string;
+}
+
+export interface ConstraintSlot {
+  id: string;
+  tags: string[];
+  minStage: number;
+  zh: string;
+  en: string;
+  forbiddenZh?: string[];
+  forbiddenEn?: string[];
+}
+
+export interface WordPair {
+  zh: string;
+  en: string;
+}
+
+export interface SlotPromptData {
+  topics: TopicTemplate[];
+  audiences: AudienceSlot[];
+  constraints: ConstraintSlot[];
+  wordPairs: WordPair[];
+  clozeFrames: { zh: string[]; en: string[] };
+  genericFollowUps: { zh: string[]; en: string[] };
+  pptTransitions: { zh: string[]; en: string[] };
+}
+
+export interface GeneratedPrompt {
+  comboKey: string;
+  topicId: string;
+  category: PromptCategory;
+  archetype: Archetype;
+  titleZh: string;
+  titleEn: string;
+  audienceZh?: string;
+  audienceEn?: string;
+  constraintId?: string;
+  constraintZh?: string;
+  constraintEn?: string;
+  forbiddenZh?: string[];
+  forbiddenEn?: string[];
+  wordPair?: WordPair;
+  clozeZh?: string;
+  clozeEn?: string;
+  followUpsZh: string[];
+  followUpsEn: string[];
+  isWeakReview?: boolean;
+  isBoss?: boolean;
+  suggestedLang?: LangCode;
+}
+
+export interface PrepCheckState {
+  point: boolean;
+  reason: boolean;
+  example: boolean;
+  summary: boolean;
+}
+
+export interface WeakItem {
+  comboKey: string;
+  topicId: string;
+  lastLang: LangCode;
+  lastConstraintId?: string;
+  nextDueAt: number;
+  reason: 'pause' | 'filler' | 'ttft';
+  failCount: number;
+}
+
+export interface CurriculumStageConfig {
+  stage: 0 | 1 | 2 | 3 | 4 | 5;
+  title: string;
+  goal: string;
+  durationSec: 25 | 45 | 60 | 90;
+  prepSeconds: 5 | 10 | 30;
+  archetypes: Archetype[];
+  enableSlots: boolean;
+  showCloze: boolean;
+  showPrepLights: boolean;
+  showSignposts: boolean;
+  blurEnabled: boolean;
+  hideKeywordsOnStart: boolean;
+  requireRetry2: boolean;
+  bilingualSwitch: boolean;
+  followUpCount: 0 | 1 | 2;
+  requiredPasses: number;
+  bossOnFinal?: boolean;
+}
+
+export interface CurriculumState {
+  unlockedStage: 0 | 1 | 2 | 3 | 4 | 5;
+  stagePasses: Record<number, number>;
+  stageConsecutiveFails: Record<number, number>;
+  placementDone: boolean;
+  seenTopicIds: string[];
+  weakQueue: WeakItem[];
+}

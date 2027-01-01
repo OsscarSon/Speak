@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, ChevronDown, ChevronUp, Loader2, Sparkles, Trash2, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, Loader2, RotateCcw, Sparkles, Trash2, X } from 'lucide-react';
 import { getAudioBlob } from '../lib/db';
 import { analyzeWithGeminiCoach } from '../lib/geminiCoach';
+import { getTopicTitleById } from '../lib/promptGenerator';
 import { useDrillStore } from '../store/useDrillStore';
-import type { AiFeedback, AttemptRecord, DrillMode, DrillSession } from '../types';
+import type { AiFeedback, AttemptRecord, DrillMode, DrillSession, WeakItem } from '../types';
 import { DeltaCard } from './DeltaCard';
 import { TimelineHeatmap } from './TimelineHeatmap';
 
@@ -122,7 +123,15 @@ const PHASE_LABELS: Record<AttemptRecord['phase'], string> = {
   try1: 'Try 1',
   bridge_en: 'English 首遍',
   qa: '突袭追问',
+  qa1: '追问 1',
+  qa2: '追问 2',
   try2: 'Try 2 重讲',
+};
+
+const WEAK_REASON_LABELS: Record<WeakItem['reason'], string> = {
+  pause: '冷场停顿',
+  filler: '水词偏多',
+  ttft: '开题过慢',
 };
 
 const HistoryAiTable: React.FC<{ feedback: AiFeedback; fillerPerMin: number }> = ({
@@ -361,10 +370,15 @@ const ExpandedSessionPanel: React.FC<ExpandedSessionPanelProps> = ({ session }) 
 };
 
 export const HistoryView: React.FC = () => {
-  const { sessions, deleteSession } = useDrillStore();
+  const { sessions, deleteSession, curriculumState, customTopics } = useDrillStore();
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [weakOpen, setWeakOpen] = useState(false);
 
   const recent30 = useMemo(() => sessions.slice(0, 30), [sessions]);
+  const dueWeakCount = useMemo(
+    () => curriculumState.weakQueue.filter((w) => w.nextDueAt <= Date.now()).length,
+    [curriculumState.weakQueue],
+  );
 
   const trendSeries = useMemo(() => {
     const chronological = [...recent30].reverse();
@@ -372,7 +386,9 @@ export const HistoryView: React.FC = () => {
     const avgPauses: number[] = [];
 
     for (const s of chronological) {
-      const scored = s.attempts.filter((a) => a.phase !== 'qa');
+      const scored = s.attempts.filter(
+        (a) => a.phase !== 'qa' && a.phase !== 'qa1' && a.phase !== 'qa2',
+      );
       const pool = scored.length > 0 ? scored : s.attempts;
       if (pool.length === 0) continue;
       const meanFiller =
@@ -400,6 +416,51 @@ export const HistoryView: React.FC = () => {
         <h1 className="text-xl font-bold text-text-main">历史记录</h1>
         <span className="text-xs text-text-muted">最近 {recent30.length} 条</span>
       </header>
+
+      {/* Weak review queue strip */}
+      <div className="overflow-hidden rounded-xl border border-border-sub bg-bg-card">
+        <button
+          type="button"
+          onClick={() => setWeakOpen((v) => !v)}
+          className="flex w-full items-center justify-between px-4 py-2.5 text-xs"
+        >
+          <span className="inline-flex items-center gap-2 font-medium text-text-main">
+            <RotateCcw className="h-3.5 w-3.5 text-warn-amber" />
+            <span>弱项回炉队列</span>
+            <span className="tabular-nums rounded border border-border-sub bg-bg-main px-1.5 py-0.5 text-[10px] text-text-muted">
+              总计 {curriculumState.weakQueue.length} · 当前到期 {dueWeakCount}
+            </span>
+          </span>
+          {curriculumState.weakQueue.length > 0 &&
+            (weakOpen ? (
+              <ChevronUp className="h-4 w-4 text-text-muted" />
+            ) : (
+              <ChevronDown className="h-4 w-4 text-text-muted" />
+            ))}
+        </button>
+        {weakOpen && curriculumState.weakQueue.length > 0 && (
+          <div className="divide-y divide-border-sub border-t border-border-sub bg-bg-main/50">
+            {curriculumState.weakQueue.map((w) => {
+              const due = w.nextDueAt <= Date.now();
+              return (
+                <div key={w.topicId} className="flex items-center justify-between gap-2 px-4 py-2 text-xs">
+                  <div className="min-w-0 flex-1 truncate text-text-main">
+                    {getTopicTitleById(w.topicId, customTopics)}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5 text-[10px]">
+                    <span className="rounded border border-warn-amber/40 bg-warn-amber/10 px-1.5 py-0.5 text-warn-amber">
+                      {WEAK_REASON_LABELS[w.reason]}
+                    </span>
+                    <span className={due ? 'text-warn-red' : 'text-text-muted'}>
+                      {due ? '已到期' : `${Math.ceil((w.nextDueAt - Date.now()) / 86_400_000)}天后`}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
 
       {/* Two lightweight SVG line charts */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -448,11 +509,25 @@ export const HistoryView: React.FC = () => {
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
-                      <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-text-muted">
+                      <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11px] text-text-muted">
                         <span className="tabular-nums">{formatDate(session.createdAt)}</span>
                         <span className="rounded border border-border-sub bg-bg-main px-1.5 py-0.5 text-text-main">
-                          {MODE_LABELS[session.mode]}
+                          {session.stageOrigin === 'placement'
+                            ? '跳级测'
+                            : typeof session.stageOrigin === 'number'
+                              ? `Stage ${session.stageOrigin}`
+                              : MODE_LABELS[session.mode]}
                         </span>
+                        {session.isBoss && (
+                          <span className="rounded border border-warn-red/50 bg-warn-red/15 px-1.5 py-0.5 text-[10px] font-semibold text-warn-red">
+                            Boss
+                          </span>
+                        )}
+                        {session.constraintLabel && (
+                          <span className="max-w-[180px] truncate rounded border border-accent/30 bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent">
+                            {session.constraintLabel}
+                          </span>
+                        )}
                         {!hasAnyAudio && (
                           <span className="text-text-muted/80">· 音频已释放</span>
                         )}

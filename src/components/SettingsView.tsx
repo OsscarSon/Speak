@@ -7,14 +7,23 @@ import {
   Mic,
   Pencil,
   Plus,
+  RotateCcw,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { calibrateNoiseFloor, requestMediaStream } from '../lib/audioEngine';
 import { getAudioStorageStats } from '../lib/db';
 import { GEMINI_MODEL_PRESETS } from '../lib/geminiCoach';
-import { BUILTIN_PROMPTS, useDrillStore } from '../store/useDrillStore';
-import type { PromptItem } from '../types';
+import {
+  ARCHETYPE_LABELS,
+  BUILTIN_TOPICS,
+  getTemplateStats,
+  parseBatchCustomTopics,
+} from '../lib/promptGenerator';
+import { useDrillStore } from '../store/useDrillStore';
+import type { Archetype, TopicTemplate } from '../types';
+
+const VALID_ARCHETYPES: Archetype[] = ['choice', 'explain', 'story', 'rescue', 'word_pair'];
 
 function downloadJsonFile(filename: string, data: unknown): void {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -26,45 +35,54 @@ function downloadJsonFile(filename: string, data: unknown): void {
   URL.revokeObjectURL(url);
 }
 
-function validateImportedPrompts(raw: unknown): { ok: true; items: PromptItem[] } | { ok: false; error: string } {
+/**
+ * 兼容新 TopicTemplate 结构与旧版 PromptItem（titleZh/titleEn）导入校验
+ */
+function validateImportedTopics(
+  raw: unknown,
+): { ok: true; items: TopicTemplate[] } | { ok: false; error: string } {
   if (!Array.isArray(raw)) {
     return { ok: false, error: 'JSON 根节点必须是数组 [...]' };
   }
   if (raw.length === 0) {
     return { ok: false, error: '导入数组不能为空' };
   }
-  const items: PromptItem[] = [];
+  const items: TopicTemplate[] = [];
   for (let i = 0; i < raw.length; i++) {
     const entry = raw[i];
     if (!entry || typeof entry !== 'object') {
       return { ok: false, error: `第 ${i + 1} 项不是有效的 JSON 对象` };
     }
     const obj = entry as Record<string, unknown>;
-    if (typeof obj.titleZh !== 'string' || !obj.titleZh.trim()) {
-      return { ok: false, error: `第 ${i + 1} 项缺少非空字符串字段 titleZh` };
+    const zhVal = typeof obj.zh === 'string' ? obj.zh.trim() : typeof obj.titleZh === 'string' ? obj.titleZh.trim() : '';
+    const enVal = typeof obj.en === 'string' ? obj.en.trim() : typeof obj.titleEn === 'string' ? obj.titleEn.trim() : zhVal;
+
+    if (!zhVal) {
+      return { ok: false, error: `第 ${i + 1} 项缺少非空字段 zh（或旧版 titleZh）` };
     }
-    if (typeof obj.titleEn !== 'string' || !obj.titleEn.trim()) {
-      return { ok: false, error: `第 ${i + 1} 项缺少非空字符串字段 titleEn` };
-    }
-    if (
-      !Array.isArray(obj.followUpsZh) ||
-      !obj.followUpsZh.every((s) => typeof s === 'string')
-    ) {
-      return { ok: false, error: `第 ${i + 1} 项 followUpsZh 必须是字符串数组` };
-    }
-    if (
-      !Array.isArray(obj.followUpsEn) ||
-      !obj.followUpsEn.every((s) => typeof s === 'string')
-    ) {
-      return { ok: false, error: `第 ${i + 1} 项 followUpsEn 必须是字符串数组` };
-    }
+    const followUpsZh = Array.isArray(obj.followUpsZh)
+      ? obj.followUpsZh.filter((s): s is string => typeof s === 'string').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const followUpsEn = Array.isArray(obj.followUpsEn)
+      ? obj.followUpsEn.filter((s): s is string => typeof s === 'string').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const archetype: Archetype =
+      typeof obj.archetype === 'string' && VALID_ARCHETYPES.includes(obj.archetype as Archetype)
+        ? (obj.archetype as Archetype)
+        : 'story';
+    const tags = Array.isArray(obj.tags)
+      ? obj.tags.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : ['general', 'custom'];
+
     items.push({
       id: typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : '',
       category: 'custom',
-      titleZh: obj.titleZh.trim(),
-      titleEn: obj.titleEn.trim(),
-      followUpsZh: obj.followUpsZh.map((s) => s.trim()).filter(Boolean),
-      followUpsEn: obj.followUpsEn.map((s) => s.trim()).filter(Boolean),
+      tags,
+      archetype,
+      zh: zhVal,
+      en: enVal,
+      followUpsZh,
+      followUpsEn,
       isCustom: true,
     });
   }
@@ -75,16 +93,22 @@ export const SettingsView: React.FC = () => {
   const {
     settings,
     sessions,
-    customPrompts,
+    customTopics,
+    migratedLegacyPromptCount,
+    curriculumState,
     updateSettings,
     setCalibrated,
     clearAllAudio,
     runAudioCleanup,
-    addCustomPrompt,
-    updateCustomPrompt,
-    deleteCustomPrompt,
-    importCustomPrompts,
+    resetCurriculumProgress,
+    addCustomTopic,
+    updateCustomTopic,
+    deleteCustomTopic,
+    importCustomTopics,
+    batchAddCustomTopics,
   } = useDrillStore();
+
+  const templateStats = getTemplateStats();
 
   // Audio stats
   const [storageStats, setStorageStats] = useState({ count: 0, totalMB: 0 });
@@ -94,15 +118,21 @@ export const SettingsView: React.FC = () => {
   const [calibrating, setCalibrating] = useState(false);
   const [calibNotice, setCalibNotice] = useState<string | null>(null);
 
-  // Prompt editor
+  // TopicTemplate editor
   const [showBuiltin, setShowBuiltin] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [titleZh, setTitleZh] = useState('');
-  const [titleEn, setTitleEn] = useState('');
+  const [zh, setZh] = useState('');
+  const [en, setEn] = useState('');
+  const [archetype, setArchetype] = useState<Archetype>('story');
   const [followUpsZhText, setFollowUpsZhText] = useState('');
   const [followUpsEnText, setFollowUpsEnText] = useState('');
   const [promptMsg, setPromptMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Batch 1-line-per-topic import
+  const [batchText, setBatchText] = useState('');
+  const [batchArchetype, setBatchArchetype] = useState<Archetype>('story');
+  const [batchMsg, setBatchMsg] = useState<string | null>(null);
 
   // AI Coach settings (expanded by default)
   const [aiOpen, setAiOpen] = useState(true);
@@ -161,6 +191,13 @@ export const SettingsView: React.FC = () => {
     );
   };
 
+  const handleResetCurriculum = () => {
+    if (!window.confirm('确定重置 Stage 0–5 闯关进度与弱项回炉队列吗？')) return;
+    if (!window.confirm('再次确认：只会重置闯关进度，不会删除任何历史记录或本地音频。')) return;
+    resetCurriculumProgress();
+    setStorageNotice('已重置闯关进度（历史记录与音频完整保留）。');
+  };
+
   const handleExportMetrics = () => {
     downloadJsonFile(`speak-metrics-${new Date().toISOString().slice(0, 10)}.json`, {
       exportedAt: new Date().toISOString(),
@@ -171,16 +208,17 @@ export const SettingsView: React.FC = () => {
 
   const resetPromptForm = () => {
     setEditingId(null);
-    setTitleZh('');
-    setTitleEn('');
+    setZh('');
+    setEn('');
+    setArchetype('story');
     setFollowUpsZhText('');
     setFollowUpsEnText('');
   };
 
   const handleSavePrompt = () => {
     setPromptMsg(null);
-    if (!titleZh.trim()) {
-      setPromptMsg({ kind: 'err', text: '请填写中文题目（titleZh）。' });
+    if (!zh.trim()) {
+      setPromptMsg({ kind: 'err', text: '请填写中文题目（zh）。' });
       return;
     }
     const followUpsZh = followUpsZhText
@@ -193,29 +231,32 @@ export const SettingsView: React.FC = () => {
       .filter(Boolean);
 
     if (editingId) {
-      updateCustomPrompt(editingId, {
-        titleZh,
-        titleEn: titleEn.trim() || titleZh.trim(),
+      updateCustomTopic(editingId, {
+        zh,
+        en: en.trim() || zh.trim(),
+        archetype,
         followUpsZh,
         followUpsEn,
       });
       setPromptMsg({ kind: 'ok', text: '已更新自定义题。' });
     } else {
-      addCustomPrompt({
-        titleZh,
-        titleEn: titleEn.trim() || titleZh.trim(),
+      addCustomTopic({
+        zh,
+        en: en.trim() || zh.trim(),
+        archetype,
         followUpsZh,
         followUpsEn,
       });
-      setPromptMsg({ kind: 'ok', text: '已新增自定义题。' });
+      setPromptMsg({ kind: 'ok', text: '已新增自定义题（未填追问将自动挂载通用追问）。' });
     }
     resetPromptForm();
   };
 
-  const handleStartEdit = (item: PromptItem) => {
+  const handleStartEdit = (item: TopicTemplate) => {
     setEditingId(item.id);
-    setTitleZh(item.titleZh);
-    setTitleEn(item.titleEn);
+    setZh(item.zh);
+    setEn(item.en);
+    setArchetype(item.archetype);
     setFollowUpsZhText(item.followUpsZh.join('\n'));
     setFollowUpsEnText(item.followUpsEn.join('\n'));
     setPromptMsg(null);
@@ -229,16 +270,28 @@ export const SettingsView: React.FC = () => {
     try {
       const text = await file.text();
       const parsed = JSON.parse(text) as unknown;
-      const result = validateImportedPrompts(parsed);
+      const result = validateImportedTopics(parsed);
       if (!result.ok) {
         setPromptMsg({ kind: 'err', text: `导入校验失败：${result.error}` });
         return;
       }
-      const count = importCustomPrompts(result.items);
-      setPromptMsg({ kind: 'ok', text: `成功导入 ${count} 道自定义题。` });
+      const count = importCustomTopics(result.items);
+      setPromptMsg({ kind: 'ok', text: `成功导入 ${count} 道自定义题（兼容旧版格式）。` });
     } catch {
       setPromptMsg({ kind: 'err', text: '文件不是合法的 JSON 格式。' });
     }
+  };
+
+  const handleBatchImport = () => {
+    setBatchMsg(null);
+    const parsed = parseBatchCustomTopics(batchText, batchArchetype);
+    if (parsed.length === 0) {
+      setBatchMsg('请先粘贴至少一行有效题目。');
+      return;
+    }
+    const added = batchAddCustomTopics(parsed);
+    setBatchText('');
+    setBatchMsg(`已速灌新增 ${added} 道自定义题（已自动挂载通用追问）。`);
   };
 
   return (
@@ -310,17 +363,15 @@ export const SettingsView: React.FC = () => {
           </div>
         </div>
 
-        {calibNotice && (
-          <div className="text-xs text-text-muted">{calibNotice}</div>
-        )}
+        {calibNotice && <div className="text-xs text-text-muted">{calibNotice}</div>}
       </section>
 
-      {/* Audio Storage Cleanup */}
+      {/* Audio Storage Cleanup & Progress Reset */}
       <section className="space-y-4 rounded-xl border border-border-sub bg-bg-card p-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-text-main">
             <HardDrive className="h-4 w-4 text-accent" />
-            <span>音频存储与清理</span>
+            <span>音频存储与闯关进度</span>
           </div>
           <span className="tabular-nums text-xs text-text-muted">
             {storageStats.totalMB.toFixed(2)} MB · {storageStats.count} 段
@@ -379,16 +430,24 @@ export const SettingsView: React.FC = () => {
             <Download className="h-3.5 w-3.5" />
             <span>导出全部指标 JSON</span>
           </button>
+          <button
+            type="button"
+            onClick={handleResetCurriculum}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-warn-amber/40 bg-warn-amber/10 px-3 py-1.5 text-xs text-warn-amber transition hover:bg-warn-amber/20"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>重置闯关进度（当前 Stage {curriculumState.unlockedStage}）</span>
+          </button>
         </div>
 
         {storageNotice && <div className="text-xs text-text-muted">{storageNotice}</div>}
       </section>
 
-      {/* Prompt Bank Management */}
+      {/* Template Pool Stats & Custom Prompt Management */}
       <section className="space-y-4 rounded-xl border border-border-sub bg-bg-card p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-sm font-semibold text-text-main">
-            题库管理（内置 {BUILTIN_PROMPTS.length} / 自定义 {customPrompts.length}）
+            动态题库池（自定义 {customTopics.length}）
           </div>
           <div className="flex items-center gap-2">
             <input
@@ -408,10 +467,8 @@ export const SettingsView: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() =>
-                downloadJsonFile('speak-custom-prompts.json', customPrompts)
-              }
-              disabled={customPrompts.length === 0}
+              onClick={() => downloadJsonFile('speak-custom-topics.json', customTopics)}
+              disabled={customTopics.length === 0}
               className="inline-flex items-center gap-1 rounded-lg border border-border-sub bg-bg-main px-2.5 py-1.5 text-xs text-text-main transition hover:border-accent disabled:opacity-40"
             >
               <Download className="h-3.5 w-3.5" />
@@ -420,35 +477,120 @@ export const SettingsView: React.FC = () => {
           </div>
         </div>
 
-        {/* Add / Edit custom prompt form */}
+        {/* Builtin template stats */}
+        <div className="grid grid-cols-4 gap-2 rounded-lg border border-border-sub bg-bg-main p-2.5 text-center">
+          <div>
+            <div className="text-[10px] text-text-muted">话题</div>
+            <div className="tabular-nums text-sm font-semibold text-text-main">
+              {templateStats.topics}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] text-text-muted">听众</div>
+            <div className="tabular-nums text-sm font-semibold text-text-main">
+              {templateStats.audiences}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] text-text-muted">硬约束</div>
+            <div className="tabular-nums text-sm font-semibold text-text-main">
+              {templateStats.constraints}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] text-text-muted">双词</div>
+            <div className="tabular-nums text-sm font-semibold text-text-main">
+              {templateStats.wordPairs}
+            </div>
+          </div>
+        </div>
+
+        {migratedLegacyPromptCount > 0 && (
+          <div className="rounded-lg border border-accent/30 bg-accent/10 px-3 py-2 text-xs text-accent">
+            已自动迁移 {migratedLegacyPromptCount} 道旧版自定义题为 TopicTemplate 结构。
+          </div>
+        )}
+
+        {/* Batch 1-line-per-topic quick import */}
         <div className="space-y-2.5 rounded-lg border border-border-sub bg-bg-main p-3">
-          <div className="text-xs font-medium text-text-muted">
-            {editingId ? '编辑自定义题' : '新增自定义题'}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-medium text-text-main">
+              现实素材一行一题速灌（最多 100 行）
+            </span>
+            <select
+              value={batchArchetype}
+              onChange={(ev) => setBatchArchetype(ev.target.value as Archetype)}
+              className="h-7 rounded border border-border-sub bg-bg-card px-2 text-[11px] text-text-main outline-none focus:border-accent"
+            >
+              {VALID_ARCHETYPES.filter((a) => a !== 'word_pair').map((a) => (
+                <option key={a} value={a}>
+                  默认题型：{ARCHETYPE_LABELS[a]}
+                </option>
+              ))}
+            </select>
+          </div>
+          <textarea
+            rows={4}
+            value={batchText}
+            onChange={(ev) => setBatchText(ev.target.value)}
+            placeholder={'粘贴考题 / PPT 标题 / 答辩要点，一行一题：\n例如：解释我们模型在低光照下的误差来源\n例如：为什么不直接用现成开源方案？'}
+            className="w-full rounded-lg border border-border-sub bg-bg-card px-3 py-2 text-xs leading-relaxed text-text-main outline-none focus:border-accent"
+          />
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={handleBatchImport}
+              className="inline-flex items-center gap-1 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white transition hover:brightness-110"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>一键解析导入</span>
+            </button>
+            {batchMsg && <span className="text-xs text-good">{batchMsg}</span>}
+          </div>
+        </div>
+
+        {/* Add / Edit custom TopicTemplate form */}
+        <div className="space-y-2.5 rounded-lg border border-border-sub bg-bg-main p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-text-muted">
+              {editingId ? '编辑自定义题' : '单条新增自定义题'}
+            </span>
+            <select
+              value={archetype}
+              onChange={(ev) => setArchetype(ev.target.value as Archetype)}
+              className="h-7 rounded border border-border-sub bg-bg-card px-2 text-[11px] text-text-main outline-none focus:border-accent"
+            >
+              {VALID_ARCHETYPES.filter((a) => a !== 'word_pair').map((a) => (
+                <option key={a} value={a}>
+                  {ARCHETYPE_LABELS[a]}
+                </option>
+              ))}
+            </select>
           </div>
           <input
             type="text"
             placeholder="中文题目（必填）"
-            value={titleZh}
-            onChange={(ev) => setTitleZh(ev.target.value)}
+            value={zh}
+            onChange={(ev) => setZh(ev.target.value)}
             className="h-9 w-full rounded-lg border border-border-sub bg-bg-card px-3 text-xs text-text-main outline-none focus:border-accent"
           />
           <input
             type="text"
             placeholder="英文题目（选填，留空则同中文）"
-            value={titleEn}
-            onChange={(ev) => setTitleEn(ev.target.value)}
+            value={en}
+            onChange={(ev) => setEn(ev.target.value)}
             className="h-9 w-full rounded-lg border border-border-sub bg-bg-card px-3 text-xs text-text-main outline-none focus:border-accent"
           />
           <textarea
             rows={2}
-            placeholder="中文追问（每行一条，选填）"
+            placeholder="中文追问（每行一条，选填，留空自动挂通用追问）"
             value={followUpsZhText}
             onChange={(ev) => setFollowUpsZhText(ev.target.value)}
             className="w-full rounded-lg border border-border-sub bg-bg-card px-3 py-2 text-xs text-text-main outline-none focus:border-accent"
           />
           <textarea
             rows={2}
-            placeholder="英文追问（每行一条，选填）"
+            placeholder="英文追问（每行一条，选填，留空自动挂通用追问）"
             value={followUpsEnText}
             onChange={(ev) => setFollowUpsEnText(ev.target.value)}
             className="w-full rounded-lg border border-border-sub bg-bg-card px-3 py-2 text-xs text-text-main outline-none focus:border-accent"
@@ -473,26 +615,29 @@ export const SettingsView: React.FC = () => {
             )}
           </div>
           {promptMsg && (
-            <div
-              className={`text-xs ${
-                promptMsg.kind === 'ok' ? 'text-good' : 'text-warn-red'
-              }`}
-            >
+            <div className={`text-xs ${promptMsg.kind === 'ok' ? 'text-good' : 'text-warn-red'}`}>
               {promptMsg.text}
             </div>
           )}
         </div>
 
-        {/* Custom prompts list */}
-        {customPrompts.length > 0 && (
+        {/* Custom topics list */}
+        {customTopics.length > 0 && (
           <div className="space-y-2">
             <div className="text-xs font-medium text-text-muted">自定义题列表</div>
-            <div className="divide-y divide-border-sub rounded-lg border border-border-sub bg-bg-main">
-              {customPrompts.map((item) => (
+            <div className="max-h-72 divide-y divide-border-sub overflow-y-auto rounded-lg border border-border-sub bg-bg-main">
+              {customTopics.map((item) => (
                 <div key={item.id} className="flex items-start justify-between gap-2 px-3 py-2.5">
                   <div className="min-w-0 flex-1">
-                    <div className="text-xs font-medium text-text-main">{item.titleZh}</div>
-                    <div className="mt-0.5 text-[11px] text-text-muted">{item.titleEn}</div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded border border-border-sub bg-bg-card px-1 py-0.5 text-[9px] text-text-muted">
+                        {ARCHETYPE_LABELS[item.archetype]}
+                      </span>
+                      <span className="truncate text-xs font-medium text-text-main">{item.zh}</span>
+                    </div>
+                    {item.en !== item.zh && (
+                      <div className="mt-0.5 text-[11px] text-text-muted">{item.en}</div>
+                    )}
                   </div>
                   <div className="flex shrink-0 gap-1">
                     <button
@@ -505,7 +650,7 @@ export const SettingsView: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => deleteCustomPrompt(item.id)}
+                      onClick={() => deleteCustomTopic(item.id)}
                       className="rounded p-1 text-text-muted hover:bg-warn-red/15 hover:text-warn-red"
                       title="删除"
                     >
@@ -518,22 +663,27 @@ export const SettingsView: React.FC = () => {
           </div>
         )}
 
-        {/* Builtin prompts accordion */}
+        {/* Builtin topics accordion */}
         <div>
           <button
             type="button"
             onClick={() => setShowBuiltin((v) => !v)}
             className="flex w-full items-center justify-between rounded-lg border border-border-sub bg-bg-main px-3 py-2 text-xs text-text-muted transition hover:text-text-main"
           >
-            <span>查看内置题库（{BUILTIN_PROMPTS.length} 题）</span>
+            <span>查看内置话题模板（{BUILTIN_TOPICS.length} 题）</span>
             {showBuiltin ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
           </button>
           {showBuiltin && (
             <div className="mt-2 max-h-64 divide-y divide-border-sub overflow-y-auto rounded-lg border border-border-sub bg-bg-main">
-              {BUILTIN_PROMPTS.map((item) => (
+              {BUILTIN_TOPICS.map((item) => (
                 <div key={item.id} className="px-3 py-2">
-                  <div className="text-xs text-text-main">{item.titleZh}</div>
-                  <div className="mt-0.5 text-[11px] text-text-muted">{item.titleEn}</div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="rounded border border-border-sub bg-bg-card px-1 py-0.5 text-[9px] text-accent">
+                      {ARCHETYPE_LABELS[item.archetype]}
+                    </span>
+                    <span className="text-xs text-text-main">{item.zh}</span>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-text-muted">{item.en}</div>
                 </div>
               ))}
             </div>

@@ -389,10 +389,11 @@ export class AudioRecorderController {
     const speakingRatio =
       totalSamples > 0 ? Math.min(1, Math.max(0, Number((speechSamples / totalSamples).toFixed(3)))) : 0;
 
-    // Detect >= 2.0s pause segments (200ms per sample)
+    // Detect >= 2.0s pause segments (200ms per sample) and track overall max silence
     const sampleStepSec = totalSamples > 0 ? durationSec / totalSamples : 0.2;
     const pauses: PauseSegment[] = [];
     let silenceStartIdx: number | null = null;
+    let maxSilenceSec = 0;
 
     for (let i = 0; i <= totalSamples; i++) {
       const isSilent = i < totalSamples ? !this.speechFlags[i] : false;
@@ -402,12 +403,24 @@ export class AudioRecorderController {
         const startSec = Number((silenceStartIdx * sampleStepSec).toFixed(1));
         const endSec = Number((i * sampleStepSec).toFixed(1));
         const segDur = Number((endSec - startSec).toFixed(1));
+        if (Number.isFinite(segDur) && segDur > maxSilenceSec) {
+          maxSilenceSec = segDur;
+        }
         if (segDur >= 2.0) {
           pauses.push({ startSec, endSec, durationSec: segDur });
         }
         silenceStartIdx = null;
       }
     }
+
+    const maxPauseFromPauses =
+      pauses.length > 0 ? Math.max(...pauses.map((p) => p.durationSec)) : 0;
+    const maxPauseSec = Number(
+      (Number.isFinite(maxPauseFromPauses) && maxPauseFromPauses > 0
+        ? maxPauseFromPauses
+        : maxSilenceSec
+      ).toFixed(1),
+    );
 
     const ttftSec =
       this.firstSpeechSec !== null
@@ -419,6 +432,7 @@ export class AudioRecorderController {
       ttftSec: Number.isFinite(ttftSec) ? ttftSec : 0,
       speakingRatio: Number.isFinite(speakingRatio) ? speakingRatio : 0,
       longPauseCount: pauses.length,
+      maxPauseSec: Number.isFinite(maxPauseSec) ? maxPauseSec : 0,
       fillerCount: 0,
       fillerTimestamps: [],
       fillerPerMin: 0,

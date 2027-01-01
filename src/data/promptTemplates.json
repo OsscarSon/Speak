@@ -1,0 +1,348 @@
+{
+  "topics": [
+    {
+      "id": "t-op-01",
+      "category": "opinion",
+      "tags": ["general", "opinion", "daily"],
+      "archetype": "choice",
+      "zh": "早起自律和熬夜专注，到底哪一种更有效率？不准说「看情况」。",
+      "en": "Waking up early vs. working late at night: which is truly more productive? Pick one side.",
+      "followUpsZh": ["如果一个人天生夜猫子，强行早起反而发困，你的观点还成立吗？", "反方说早起只是心理安慰，真正决定效率的是专注力，你怎么反驳？"],
+      "followUpsEn": ["If someone is naturally a night owl, does your view still hold?", "Critics say waking early is placebo and focus is what counts. Push back."]
+    },
+    {
+      "id": "t-op-02",
+      "category": "opinion",
+      "tags": ["general", "opinion", "tech"],
+      "archetype": "choice",
+      "zh": "短视频是在帮我们快速获取知识，还是在摧毁专注力？强制站队。",
+      "en": "Are short videos helping us learn faster or wrecking our attention span? Pick a side.",
+      "followUpsZh": ["能不能承认它至少在一个场景下确实不可替代？", "问题到底出在用户没自制力，还是平台算法设计？"],
+      "followUpsEn": ["Name one scenario where short videos are genuinely irreplaceable.", "Is the blame mainly on users or on platform algorithms?"]
+    },
+    {
+      "id": "t-op-03",
+      "category": "opinion",
+      "tags": ["general", "opinion", "team"],
+      "archetype": "choice",
+      "zh": "团队里有一个能力极强但脾气差的人，该留还是该换？",
+      "en": "Should a team keep a brilliant member who is hard to work with, or let them go?",
+      "followUpsZh": ["如果截止日期只剩 7 天，离开他项目可能崩盘，你怎么选？", "留下他导致其他认真的人开始摆烂，你怎么救？"],
+      "followUpsEn": ["If the deadline is 7 days away and losing them risks failure, what do you choose?", "If keeping them demotivates everyone else, how do you fix it?"]
+    },
+    {
+      "id": "t-op-04",
+      "category": "opinion",
+      "tags": ["general", "opinion", "career"],
+      "archetype": "choice",
+      "zh": "年轻人在选方向时，该先选兴趣还是先选赚钱？",
+      "en": "When choosing a path early on, should passion or income come first?",
+      "followUpsZh": ["很多人根本不知道自己兴趣是什么，你的建议还管用吗？", "举一个反例来挑战一下你自己的立场。"],
+      "followUpsEn": ["What if someone genuinely doesn't know their passion yet?", "Give one counterexample that challenges your own position."]
+    },
+    {
+      "id": "t-op-05",
+      "category": "opinion",
+      "tags": ["general", "oral_exam", "education"],
+      "archetype": "choice",
+      "zh": "什么都能查到的时代，学校还应该强迫学生背诵基础公式和知识吗？",
+      "en": "When everything is searchable, should schools still make students memorize fundamentals?",
+      "followUpsZh": ["如果不缺搜索工具，背下来到底省了什么？", "用 20 秒替你的对立面说一个最有力的理由。"],
+      "followUpsEn": ["With instant lookup available, what real edge does memorization give?", "Spend 20 seconds arguing the strongest case for the other side."]
+    },
+    {
+      "id": "t-tf-01",
+      "category": "tech_future",
+      "tags": ["general", "tech", "opinion"],
+      "archetype": "choice",
+      "zh": "AI 辅导工具越来越强，学生到底是学得更深了，还是越来越懒得思考？",
+      "en": "Are AI study tools helping students learn deeper or making them stop thinking?",
+      "followUpsZh": ["划一条线：怎么用 AI 算真学习，怎么用算自欺欺人？", "坦白说，没监督时大多数学生会偏向哪一边？"],
+      "followUpsEn": ["Draw one rule separating smart AI use from fooling yourself.", "Without supervision, which habit do most students fall into?"]
+    },
+    {
+      "id": "t-tf-02",
+      "category": "tech_future",
+      "tags": ["general", "tech", "opinion"],
+      "archetype": "choice",
+      "zh": "在数据与 AI 时代，隐私和便利之间你选保哪一个？",
+      "en": "In an AI-driven world, if you must lean toward privacy or convenience, which wins?",
+      "followUpsZh": ["大家嘴上说重隐私，弹窗却秒点同意，这说明什么？", "医院想拿匿名数据训练救命模型，底线在哪？"],
+      "followUpsEn": ["People claim to value privacy yet click 'Accept All' immediately—why?", "Where is the line if hospitals use anonymized data for life-saving models?"]
+    },
+    {
+      "id": "t-tf-03",
+      "category": "tech_future",
+      "tags": ["general", "tech", "career"],
+      "archetype": "choice",
+      "zh": "AI 已能写代码和做分析，未来 5 年人类最不可替代的能力是什么？",
+      "en": "Now that AI writes code and analyses, what single human skill stays hardest to replace?",
+      "followUpsZh": ["凭什么再过五年 AI 还是学不会这个能力？", "把你的结论缩成一句有反差感的话。"],
+      "followUpsEn": ["Why will AI still struggle with that skill five years from now?", "Compress your whole claim into one memorable contrast sentence."]
+    },
+    {
+      "id": "t-ex-01",
+      "category": "tech_future",
+      "tags": ["general", "tech", "presentation"],
+      "archetype": "explain",
+      "zh": "用日常比喻解释什么是「过拟合（Overfitting）」，严禁背教科书定义。",
+      "en": "Explain 'overfitting' using an everyday analogy—zero textbook jargon.",
+      "followUpsZh": ["你这个比方在哪个细节上其实不够严谨？", "所以怎么解决过拟合？用一句话讲清楚。"],
+      "followUpsEn": ["Where does your analogy slightly break down?", "How do you fix overfitting in one plain sentence?"]
+    },
+    {
+      "id": "t-ex-02",
+      "category": "presentation",
+      "tags": ["general", "finance", "presentation"],
+      "archetype": "explain",
+      "zh": "解释什么是「复利效应」，让完全没概念的人听完觉得和自己有关。",
+      "en": "Explain 'compound interest' so a total beginner immediately sees why it matters to them.",
+      "followUpsZh": ["除了存钱，复利在学习或习惯上怎么体现？", "用不超过 20 字给它下个『说人话』的定义。"],
+      "followUpsEn": ["Outside money, where does compounding show up in daily habits?", "Give a plain-English definition in under 15 words."]
+    },
+    {
+      "id": "t-ex-03",
+      "category": "presentation",
+      "tags": ["general", "science", "presentation"],
+      "archetype": "explain",
+      "zh": "解释「熵增定律」为什么能用来说明房间和计划会越来越乱。",
+      "en": "Explain 'entropy' to describe why rooms and schedules naturally get messy.",
+      "followUpsZh": ["如果听众问『那我该怎么做才能对抗它』，你怎么接？", "别用物理名词，换一个厨房里的例子再说一遍。"],
+      "followUpsEn": ["If someone asks how to push back against entropy in daily life, what do you say?", "Give a kitchen-based analogy without any physics terms."]
+    },
+    {
+      "id": "t-ex-04",
+      "category": "presentation",
+      "tags": ["general", "science", "tech"],
+      "archetype": "explain",
+      "zh": "解释「正反馈与负反馈」的区别，并举一个身体或生活里的例子。",
+      "en": "Explain the difference between positive and negative feedback loops using one real-life example.",
+      "followUpsZh": ["很多人把『正反馈』听成『好事』，你怎么一句话纠正这个误解？", "举一个正反馈失控反而变糟糕的例子。"],
+      "followUpsEn": ["People confuse 'positive feedback' with 'good news'—fix that in one line.", "Name one positive loop that spirals into something bad."]
+    },
+    {
+      "id": "t-st-01",
+      "category": "oral_exam",
+      "tags": ["general", "oral_exam", "story"],
+      "archetype": "story",
+      "zh": "讲一次你真实失败或搞砸的瞬间，以及当时第一反应和后来的改变。",
+      "en": "Share one specific moment you failed or messed up, how you reacted, and what changed after.",
+      "followUpsZh": ["听起来偏重外部原因了，你当时自己最该背的锅是什么？", "你怎么证明自己真的改了，而不是嘴上总结？"],
+      "followUpsEn": ["What part of that mistake was completely on you?", "How did your actions later prove the lesson actually stuck?"]
+    },
+    {
+      "id": "t-st-02",
+      "category": "oral_exam",
+      "tags": ["general", "oral_exam", "story"],
+      "archetype": "story",
+      "zh": "别说『我努力负责』，用一个具体画面证明为什么该把机会给你。",
+      "en": "Without saying 'I am hardworking', use one concrete scene to show why we should pick you.",
+      "followUpsZh": ["你的这个优势在什么情况下反而会拖后腿？", "最后只留一句话，你最想让我记住哪个词？"],
+      "followUpsEn": ["When could that exact strength turn into a blind spot?", "In one final sentence, what single takeaway should I remember?"]
+    },
+    {
+      "id": "t-st-03",
+      "category": "oral_exam",
+      "tags": ["general", "oral_exam", "learning"],
+      "archetype": "story",
+      "zh": "如果要从零自学一项高难度新技能，讲清你头 30 天会怎么落地。",
+      "en": "If you had to self-learn a tough new skill from scratch, walk through your first 30 days.",
+      "followUpsZh": ["第 10 天完全卡死看不懂，你会死磕还是跳过？", "每天只有 25 分钟碎片时间，计划要怎么砍？"],
+      "followUpsEn": ["On day 10 you hit a wall—do you grind through or skip ahead?", "If you only had 25 minutes a day, what gets cut first?"]
+    },
+    {
+      "id": "t-st-04",
+      "category": "presentation",
+      "tags": ["general", "tech", "presentation"],
+      "archetype": "story",
+      "zh": "用 60 秒向外行讲清你最近在做或最想做的一个项目或兴趣作品。",
+      "en": "Explain a project or passion you worked on recently to someone with zero background.",
+      "followUpsZh": ["这个东西目前最烂、最不完善的地方在哪里？", "只给你一周和一个帮手，先重做哪个功能？"],
+      "followUpsEn": ["What is the weakest or most unfinished part of it right now?", "With one extra week and one teammate, what do you rebuild first?"]
+    },
+    {
+      "id": "t-re-01",
+      "category": "presentation",
+      "tags": ["general", "presentation", "rescue"],
+      "archetype": "rescue",
+      "zh": "上台讲到一半 PPT 突然黑屏打不开，脱稿稳住场子并讲完你的核心观点与 2 个要点。",
+      "en": "Mid-presentation your slides crash completely. Recover smoothly and deliver your core point plus two pillars.",
+      "followUpsZh": ["没有图表挡着，你最想引导观众记住哪一个关键词？", "用一句自然的话收尾并引导台下提问。"],
+      "followUpsEn": ["Without slides, which single keyword do you want the room to anchor on?", "Close naturally in one sentence and open the floor to questions."]
+    },
+    {
+      "id": "t-re-02",
+      "category": "presentation",
+      "tags": ["general", "presentation", "rescue"],
+      "archetype": "rescue",
+      "zh": "台下有人突然打断吐槽『运动太累，只会影响学习效率』，请当场体面接招。",
+      "en": "Someone interrupts: 'Exercise just exhausts me and hurts my study output.' Respond cleanly on the spot.",
+      "followUpsZh": ["不要急着否定对方，先承认他说对了什么再转折。", "丢出一个让人明天就愿意试的最小行动。"],
+      "followUpsEn": ["Acknowledge what they got right before pivoting to your point.", "Offer one tiny concrete action they could actually try tomorrow."]
+    },
+    {
+      "id": "t-re-03",
+      "category": "tech_future",
+      "tags": ["general", "tech", "rescue"],
+      "archetype": "rescue",
+      "zh": "面试官突然挑刺：『未来人人都能靠 AI 生成 App，学基础编程和数据分析是不是浪费时间？』",
+      "en": "An interviewer pushes back: 'If AI generates apps soon, why waste time learning fundamentals?'",
+      "followUpsZh": ["炫酷 Demo 和能长期稳跑的产品，最核心差在哪？", "小团队最后一个名额，选『提示词快手』还是『基础扎实的人』？"],
+      "followUpsEn": ["What separates a flashy demo from a product people actually keep using?", "One hire left: fast prompter or strong fundamentals?"]
+    },
+    {
+      "id": "t-re-04",
+      "category": "presentation",
+      "tags": ["general", "oral_exam", "rescue"],
+      "archetype": "rescue",
+      "zh": "你准备了 3 分钟发言，主持人突然压手势说『只剩最后 45 秒，直接给结论』。",
+      "en": "You prepared a 3-minute talk, but the host cuts you down: '45 seconds left—skip straight to the point.'",
+      "followUpsZh": ["刚才删掉了 2 分钟内容，哪一点绝对不能删？", "只用 10 个字以内说出你最想留下的印象。"],
+      "followUpsEn": ["Of everything you cut, which single point could you never drop?", "Leave one takeaway in under 10 words."]
+    }
+  ],
+  "audiences": [
+    { "id": "a-judge", "tags": ["general", "presentation", "rescue"], "zh": "赶时间的竞赛评委", "en": "a rushed competition judge" },
+    { "id": "a-parents", "tags": ["general", "opinion", "tech"], "zh": "完全不懂专业词的父母长辈", "en": "non-technical parents" },
+    { "id": "a-peer", "tags": ["general", "opinion", "team"], "zh": "爱唱反调的同学", "en": "a contrarian classmate" },
+    { "id": "a-interviewer", "tags": ["general", "oral_exam", "career", "tech"], "zh": "表情严肃、只看证据的面试官", "en": "a skeptical, evidence-driven interviewer" },
+    { "id": "a-kid", "tags": ["general", "science", "presentation", "tech"], "zh": "注意力只有 30 秒的初中生", "en": "a 12-year-old with a 30-second attention span" },
+    { "id": "a-crowd", "tags": ["general", "presentation", "daily"], "zh": "刚刚听完上一位演讲、有点走神的台下观众", "en": "a slightly tired audience after the previous speaker" }
+  ],
+  "constraints": [
+    {
+      "id": "c-ban",
+      "tags": ["general"],
+      "minStage": 2,
+      "zh": "禁词挑战：全程尽量不说「但是、然后、其实、就是」",
+      "en": "Word ban: avoid 'like, actually, basically, very'",
+      "forbiddenZh": ["但是", "然后", "其实", "就是"],
+      "forbiddenEn": ["like", "actually", "basically", "very"]
+    },
+    {
+      "id": "c-number",
+      "tags": ["general"],
+      "minStage": 2,
+      "zh": "必须包含至少 1 个具体数字或对比画面",
+      "en": "Must include at least 1 concrete number or vivid contrast"
+    },
+    {
+      "id": "c-concede",
+      "tags": ["general", "opinion", "rescue"],
+      "minStage": 2,
+      "zh": "先让步后反驳：第一句必须先承认反方有一点道理",
+      "en": "Start with a concession before making your main claim"
+    },
+    {
+      "id": "c-analogy",
+      "tags": ["general", "science", "tech", "presentation"],
+      "minStage": 2,
+      "zh": "必须打 1 个生活日常比方（厨房/交通/运动/游戏均可）",
+      "en": "Include one everyday analogy (food, traffic, sports, or games)"
+    },
+    {
+      "id": "c-hook",
+      "tags": ["general", "presentation", "opinion"],
+      "minStage": 3,
+      "zh": "禁用「今天我想讲/我认为」开场，第一句必须抛出反差或问题",
+      "en": "Skip 'Today I will talk about / I think'—open with a hook or contrast"
+    },
+    {
+      "id": "c-half",
+      "tags": ["general", "rescue", "oral_exam"],
+      "minStage": 4,
+      "zh": "假定时间被腰斩，只挑 1 个核心论点打穿，不准贪多",
+      "en": "Pretend time was cut in half—go deep on ONE point only"
+    },
+    {
+      "id": "c-punch",
+      "tags": ["general"],
+      "minStage": 4,
+      "zh": "收尾最后一句必须压在 15 字 / 12 词以内",
+      "en": "Final closing sentence must be under 12 words"
+    },
+    {
+      "id": "c-no-jargon",
+      "tags": ["general", "tech", "science", "presentation"],
+      "minStage": 3,
+      "zh": "去术语化：不允许甩缩写或英文专业词来撑场",
+      "en": "Zero jargon or acronyms—plain everyday words only"
+    }
+  ],
+  "wordPairs": [
+    { "zh": "闹钟 + 信任", "en": "alarm clock + trust" },
+    { "zh": "咖啡 + 截止日期", "en": "coffee + deadline" },
+    { "zh": "雨伞 + 偏见", "en": "umbrella + bias" },
+    { "zh": "电梯 + 勇气", "en": "elevator + courage" },
+    { "zh": "耳机 + 孤独", "en": "headphones + loneliness" },
+    { "zh": "地图 + 后悔", "en": "map + regret" },
+    { "zh": "冰箱 + 记忆", "en": "fridge + memory" },
+    { "zh": "球鞋 + 耐心", "en": "sneakers + patience" },
+    { "zh": "草稿纸 + 天赋", "en": "scratch paper + talent" },
+    { "zh": "交通灯 + 公平", "en": "traffic light + fairness" },
+    { "zh": "Wi-Fi + 专注", "en": "Wi-Fi + focus" },
+    { "zh": "镜子 + 自律", "en": "mirror + discipline" },
+    { "zh": "行李箱 + 成长", "en": "suitcase + growth" },
+    { "zh": "钥匙 + 机会", "en": "key + opportunity" },
+    { "zh": "便利贴 + 拖延", "en": "sticky note + procrastination" },
+    { "zh": "跑道 + 比较", "en": "running track + comparison" },
+    { "zh": "电量 5% + 冷静", "en": "5% battery + calm" },
+    { "zh": "密码 + 边界", "en": "password + boundaries" },
+    { "zh": "说明书 + 经验", "en": "manual + experience" },
+    { "zh": "红笔 + 自信", "en": "red pen + confidence" }
+  ],
+  "clozeFrames": {
+    "zh": [
+      "如果让我选，我更倾向于 ______，最直接的原因是 ______。",
+      "这件事表面上看是 ______，但真正影响结果的是 ______。",
+      "举个平时很常见的例子：每次 ______ 的时候，我们都会发现 ______。",
+      "我承认 ______ 有道理，不过只要考虑到 ______，结论就会不一样。",
+      "如果要用一句话总结，我会记住 ______，因为 ______。",
+      "以前我以为 ______，后来经历了 ______ 才发现其实应该 ______。"
+    ],
+    "en": [
+      "To be honest, I lean toward ______ mainly because ______.",
+      "On the surface this looks like ______, yet what really matters is ______.",
+      "Picture a common moment: whenever ______, you quickly notice ______.",
+      "Fair point about ______, though once you factor in ______, things shift.",
+      "If I sum it up in one line: ______ beats ______.",
+      "I used to assume ______, until ______ showed me that ______."
+    ]
+  },
+  "genericFollowUps": {
+    "zh": [
+      "站在你的对立面，用 20 秒替对方说出一个最有力的理由。",
+      "刚才说得偏抽象了，马上补一个生活里看得见的具体画面。",
+      "如果条件突然收紧一半（时间/预算减半），你最先砍掉什么？",
+      "用一句 15 字以内的话收尾，只让我记住一个词。",
+      "假设台下有人直接反驳你『这根本不现实』，你怎么接？",
+      "你刚才的观点里，哪个前提一旦不成立就会全盘翻车？"
+    ],
+    "en": [
+      "Spend 20 seconds arguing the strongest possible case for the opposite side.",
+      "That sounded slightly abstract—give one vivid real-life moment right now.",
+      "If your time or resources were cut in half, what gets dropped first?",
+      "Close in under 12 words with one idea I will remember tomorrow.",
+      "Someone says, 'That sounds nice, but it fails in real life.' Answer them.",
+      "Which single assumption in your answer is most likely to break?"
+    ]
+  },
+  "pptTransitions": {
+    "zh": [
+      "原因清楚了，但真正拉开差距的是下面这一点。",
+      "光看概念有点干，我们直接看一个具体画面。",
+      "讲完背景，接下来看我们实际遇到的最大卡点。",
+      "这一页只记住一个数字就够了，因为后面全靠它。",
+      "既然问题摆在这里，我们的解决方案其实很简单。",
+      "最后花 10 秒帮大家收个尾，只带走这一句话。"
+    ],
+    "en": [
+      "Now that the cause is clear, here is the part that actually moves the needle.",
+      "Enough theory—let's look at one concrete picture.",
+      "With the context set, this brings us straight to the biggest bottleneck.",
+      "If you only remember one number on this slide, make it this one.",
+      "Given that problem, our fix comes down to one simple move.",
+      "Let's wrap this up in ten seconds with one takeaway."
+    ]
+  }
+}
