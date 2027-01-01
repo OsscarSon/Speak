@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { calibrateNoiseFloor, requestMediaStream } from '../lib/audioEngine';
 import { getAudioStorageStats } from '../lib/db';
+import { GEMINI_MODEL_PRESETS } from '../lib/geminiCoach';
 import { BUILTIN_PROMPTS, useDrillStore } from '../store/useDrillStore';
 import type { PromptItem } from '../types';
 
@@ -103,8 +104,8 @@ export const SettingsView: React.FC = () => {
   const [promptMsg, setPromptMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // V2 AI Coach collapsed by default
-  const [v2Open, setV2Open] = useState(false);
+  // AI Coach settings (expanded by default)
+  const [aiOpen, setAiOpen] = useState(true);
 
   const refreshStats = async () => {
     const stats = await getAudioStorageStats();
@@ -540,32 +541,32 @@ export const SettingsView: React.FC = () => {
         </div>
       </section>
 
-      {/* V2 AI Coach Settings (collapsed by default) */}
+      {/* AI Coach Settings (Gemini Audio Auto Diagnosis) */}
       <section className="overflow-hidden rounded-xl border border-border-sub bg-bg-card">
         <button
           type="button"
-          onClick={() => setV2Open((v) => !v)}
+          onClick={() => setAiOpen((v) => !v)}
           className="flex w-full items-center justify-between px-4 py-3.5 text-left"
         >
           <div>
             <div className="text-sm font-semibold text-text-main">
-              V2 AI 教练设置（预留 · 当前未启用）
+              AI 口语教练（Gemini 音频自动诊断）
             </div>
             <div className="text-[11px] text-text-muted">
-              当前 V1 可使用复盘页「复制离线 AI 诊断提示词」
+              复盘页自动听音统计水词、检查 PREP 结构并直接展示 4 项诊断总结表
             </div>
           </div>
-          {v2Open ? (
+          {aiOpen ? (
             <ChevronUp className="h-4 w-4 text-text-muted" />
           ) : (
             <ChevronDown className="h-4 w-4 text-text-muted" />
           )}
         </button>
 
-        {v2Open && (
+        {aiOpen && (
           <div className="space-y-3 border-t border-border-sub p-4">
             <label className="block space-y-1 text-xs text-text-muted">
-              <span>Gemini API Key（仅存本地 localStorage）</span>
+              <span>Gemini API Key（仅存本地 localStorage，直连 Google API）</span>
               <input
                 type="password"
                 placeholder="AIza..."
@@ -575,15 +576,34 @@ export const SettingsView: React.FC = () => {
               />
             </label>
 
-            <label className="block space-y-1 text-xs text-text-muted">
+            <div className="space-y-1.5 text-xs text-text-muted">
               <span>模型 ID</span>
+              <div className="flex flex-wrap gap-1.5">
+                {GEMINI_MODEL_PRESETS.map((preset) => {
+                  const active = settings.geminiModel === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => updateSettings({ geminiModel: preset.id })}
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] transition ${
+                        active
+                          ? 'border-accent bg-accent/15 text-accent'
+                          : 'border-border-sub bg-bg-main text-text-muted hover:text-text-main'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
               <input
                 type="text"
                 value={settings.geminiModel}
                 onChange={(ev) => updateSettings({ geminiModel: ev.target.value })}
                 className="h-9 w-full rounded-lg border border-border-sub bg-bg-main px-3 text-xs text-text-main outline-none focus:border-accent"
               />
-            </label>
+            </div>
 
             <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-sub bg-bg-main p-3 text-xs leading-relaxed text-text-muted">
               <input
@@ -593,7 +613,7 @@ export const SettingsView: React.FC = () => {
                 className="mt-0.5 h-4 w-4 shrink-0 accent-[#3B82F6]"
               />
               <span>
-                我已了解：若使用免费层 API Key，按服务商条款提交的音频可能被用于改进产品；本功能在 V2 启用，当前 V1 可使用复盘页的复制提示词功能。
+                我已了解：开启 AI 诊断后，录音将从浏览器直传 Gemini API（请求已设置 store: false 不在服务端留存会话）；若使用免费层 API Key，按服务商条款提交的音频可能被用于改进产品。
               </span>
             </label>
           </div>

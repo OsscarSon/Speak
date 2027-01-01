@@ -6,9 +6,12 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  KeyRound,
+  Loader2,
   Mic,
   Plus,
   RefreshCw,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -20,8 +23,14 @@ import {
   requestMediaStream,
 } from '../lib/audioEngine';
 import { saveAudioBlob } from '../lib/db';
+import {
+  analyzeWithGeminiCoach,
+  buildCoachPrompt,
+  extractFillerStatsFromFeedback,
+} from '../lib/geminiCoach';
 import { BUILTIN_PROMPTS, useDrillStore } from '../store/useDrillStore';
 import type {
+  AiFeedback,
   AttemptMetrics,
   AttemptRecord,
   DrillSession,
@@ -35,9 +44,6 @@ import { DeltaCard } from './DeltaCard';
 import { TimelineHeatmap } from './TimelineHeatmap';
 
 const SIGNPOSTS = signpostsRaw as SignpostData;
-
-const ZH_FILLERS = ['呃', '啊', '就是', '然后', '那个', '对吧'];
-const EN_FILLERS = ['uh', 'um', 'like', 'actually', 'basically', 'very', 'good', 'I think'];
 
 const GOAL_CHIPS = [
   '开场 1 秒直接抛结论',
@@ -111,31 +117,145 @@ interface CapturedAttempt {
   blobId: string;
 }
 
-function buildOfflineCoachPrompt(
-  promptTitle: string,
-  lang: LangCode,
-  metrics: AttemptMetrics,
-  conclusion: string,
-  keywords: string[],
-  goalNote: string,
-): string {
-  const lines = [
-    '你是一名严格的口语表达教练。请根据下面这次高压口语训练的硬指标帮我诊断并给出可执行改写建议（先给 1 个最重要的问题，再给 2 条改写示范和 1 条突袭追问）：',
-    `- 题目：${promptTitle}`,
-    `- 语种：${lang === 'zh' ? '中文' : 'English'}`,
-    `- 骨架结论：${conclusion || '（未填）'}`,
-    `- 关键词：${keywords.filter(Boolean).join(' / ') || '（未填）'}`,
-    `- 时长：${metrics.durationSec.toFixed(1)}s`,
-    `- 开题反应延迟 (TTFT)：${metrics.ttftSec.toFixed(1)}s`,
-    `- 有效说话占比：${Math.round(metrics.speakingRatio * 100)}%（理想区间 75%–88%）`,
-    `- ≥2s 冷场次数：${metrics.longPauseCount} 次`,
-    `- 手动标记水词：${metrics.fillerCount} 次（${metrics.fillerPerMin.toFixed(1)} 次/分钟）`,
-    goalNote ? `- 我拟定的改进目标：${goalNote}` : '',
-    '',
-    '请直接指出我最应该改掉的表达习惯，并给我一段 60 秒示范开场。',
-  ];
-  return lines.filter((l) => l !== '').join('\n');
+interface AiSummaryTableProps {
+  feedback: AiFeedback;
+  fillerPerMin: number;
+  onApplyGoal?: (goal: string) => void;
+  compact?: boolean;
 }
+
+const AiSummaryTable: React.FC<AiSummaryTableProps> = ({
+  feedback,
+  fillerPerMin,
+  onApplyGoal,
+  compact = false,
+}) => {
+  const totalFillers = feedback.fillers.reduce((sum, item) => sum + item.count, 0);
+  const prepRows = [
+    { label: '观点 Point', ok: feedback.prepCheck.point, note: feedback.prepCheck.pointNote },
+    { label: '原因 Reason', ok: feedback.prepCheck.reason, note: feedback.prepCheck.reasonNote },
+    { label: '例子 Example', ok: feedback.prepCheck.example, note: feedback.prepCheck.exampleNote },
+    { label: '总结 Summary', ok: feedback.prepCheck.summary, note: feedback.prepCheck.summaryNote },
+  ];
+
+  const suggestedGoal = (() => {
+    if (!feedback.prepCheck.point) return '开场 1 秒直接抛结论';
+    if (!feedback.prepCheck.example) return '举一个具体画面例子';
+    if (!feedback.prepCheck.summary) return '结尾补一句核心总结';
+    if (totalFillers >= 3 && feedback.fillers[0]?.word) {
+      return `少说「${feedback.fillers[0].word}」改停 1 秒`.slice(0, 20);
+    }
+    return '';
+  })();
+
+  return (
+    <div className={`space-y-3 text-xs ${compact ? '' : 'pt-1'}`}>
+      {/* 1. 水词统计表 */}
+      <div className="overflow-hidden rounded-lg border border-border-sub bg-bg-main">
+        <div className="flex items-center justify-between border-b border-border-sub px-3 py-2 text-[11px]">
+          <span className="font-semibold text-text-main">1. 水词 / 口头禅统计</span>
+          <span className="tabular-nums font-medium text-warn-amber">
+            共 {totalFillers} 次 · {fillerPerMin.toFixed(1)} 次/分
+          </span>
+        </div>
+        {feedback.fillers.length === 0 ? (
+          <div className="px-3 py-2.5 text-good">✓ 未检测到明显水词 / 口头禅</div>
+        ) : (
+          <table className="w-full text-left">
+            <thead className="border-b border-border-sub bg-bg-card/50 text-[10px] text-text-muted">
+              <tr>
+                <th className="w-20 px-3 py-1.5 font-medium">水词</th>
+                <th className="w-16 px-2 py-1.5 font-medium">次数</th>
+                <th className="px-3 py-1.5 font-medium">原话片段</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border-sub">
+              {feedback.fillers.map((item, idx) => (
+                <tr key={`${item.word}-${idx}`}>
+                  <td className="px-3 py-2 font-semibold text-warn-amber">{item.word}</td>
+                  <td className="tabular-nums px-2 py-2 text-text-main">{item.count} 次</td>
+                  <td className="px-3 py-2 leading-relaxed text-text-muted">
+                    {item.quote || '—'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {/* 2. PREP 结构检查表 */}
+      <div className="overflow-hidden rounded-lg border border-border-sub bg-bg-main">
+        <div className="border-b border-border-sub px-3 py-2 text-[11px] font-semibold text-text-main">
+          2. PREP 结构检查
+        </div>
+        <div className="divide-y divide-border-sub">
+          {prepRows.map((row) => (
+            <div
+              key={row.label}
+              className="grid grid-cols-[96px_32px_1fr] items-start gap-2 px-3 py-2"
+            >
+              <span className="font-medium text-text-main">{row.label}</span>
+              <span
+                className={`inline-flex h-5 w-5 items-center justify-center rounded ${
+                  row.ok ? 'bg-good/15 text-good' : 'bg-warn-red/15 text-warn-red'
+                }`}
+              >
+                {row.ok ? <Check className="h-3.5 w-3.5" /> : <X className="h-3.5 w-3.5" />}
+              </span>
+              <span className="leading-relaxed text-text-muted">
+                {row.note || (row.ok ? '已到位' : '缺漏或含糊')}
+              </span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* 3. 2 句自然口语升级 */}
+      <div className="overflow-hidden rounded-lg border border-border-sub bg-bg-main">
+        <div className="border-b border-border-sub px-3 py-2 text-[11px] font-semibold text-text-main">
+          3. 口语表达升级（2 句）
+        </div>
+        {feedback.upgrades.length === 0 ? (
+          <div className="px-3 py-2.5 text-text-muted">本次表达较为自然，暂无明显生硬句。</div>
+        ) : (
+          <div className="divide-y divide-border-sub">
+            {feedback.upgrades.map((u, idx) => (
+              <div key={idx} className="space-y-1 px-3 py-2.5">
+                <div className="text-text-muted line-through decoration-warn-red/60">
+                  {u.original}
+                </div>
+                <div className="font-medium text-good">→ {u.naturalRewrite}</div>
+                {u.tip && <div className="text-[11px] text-text-muted">要点：{u.tip}</div>}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 4. 逻辑漏洞刁钻追问 */}
+      {feedback.shockFollowUp && (
+        <div className="rounded-lg border border-warn-amber/40 bg-warn-amber/10 px-3 py-2.5">
+          <div className="text-[11px] font-semibold text-warn-amber">4. 逻辑漏洞刁钻追问</div>
+          <div className="mt-1 text-sm font-medium leading-relaxed text-text-main">
+            {feedback.shockFollowUp}
+          </div>
+        </div>
+      )}
+
+      {onApplyGoal && suggestedGoal && (
+        <button
+          type="button"
+          onClick={() => onApplyGoal(suggestedGoal)}
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-3 text-[11px] font-medium text-accent transition hover:bg-accent/20"
+        >
+          <Sparkles className="h-3 w-3" />
+          <span>一键设为本轮改进目标：「{suggestedGoal}」</span>
+        </button>
+      )}
+    </div>
+  );
+};
 
 export const DrillRoom: React.FC = () => {
   const {
@@ -155,6 +275,7 @@ export const DrillRoom: React.FC = () => {
     setCalibrated,
     addSession,
     updateAttemptFillers,
+    updateAttemptAiFeedback,
     setActiveView,
   } = useDrillStore();
 
@@ -214,6 +335,13 @@ export const DrillRoom: React.FC = () => {
   const [deltaCompareBase, setDeltaCompareBase] = useState<'bridge_en' | 'try1'>(
     selectedMode === 'bilingual_switch' ? 'bridge_en' : 'try1',
   );
+
+  // In-app Gemini AI Coach diagnosis state per phase
+  const [aiLoading, setAiLoading] = useState<Partial<Record<'try1' | 'bridge_en' | 'qa' | 'try2', boolean>>>({});
+  const [aiError, setAiError] = useState<Partial<Record<'try1' | 'bridge_en' | 'qa' | 'try2', string | null>>>({});
+  const [inlineApiKey, setInlineApiKey] = useState(settings.geminiApiKey);
+  const [inlinePrivacy, setInlinePrivacy] = useState(settings.privacyAccepted);
+  const aiAutoTriggeredRef = useRef<Set<string>>(new Set());
 
   // Modals: Exit confirm & Interruption re-auth
   const [exitModalOpen, setExitModalOpen] = useState(false);
@@ -665,6 +793,121 @@ export const DrillRoom: React.FC = () => {
     void persist();
   }, [stage, captured, selectedMode, prompt, isPpt, slides, isBilingual, selectedLang, goalNote, addSession]);
 
+  const capturedRef = useRef(captured);
+  capturedRef.current = captured;
+
+  const isAiConfigured = Boolean(settings.geminiApiKey.trim() && settings.privacyAccepted);
+
+  const runAiDiagnosis = useCallback(
+    async (
+      phase: 'try1' | 'bridge_en' | 'qa' | 'try2',
+      overrideApiKey?: string,
+    ) => {
+      const target = capturedRef.current[phase];
+      if (!target || target.blob.size === 0) return;
+
+      const apiKey = (overrideApiKey ?? settings.geminiApiKey).trim();
+      if (!apiKey) return;
+
+      const promptTitle =
+        phase === 'qa'
+          ? followUpText || prompt.titleZh
+          : isPpt && slides[0]?.title.trim()
+            ? `PPT: ${slides.map((s) => s.title.trim() || '未命名').join(' / ')}`
+            : target.record.lang === 'en'
+              ? prompt.titleEn
+              : prompt.titleZh;
+
+      setAiLoading((prev) => ({ ...prev, [phase]: true }));
+      setAiError((prev) => ({ ...prev, [phase]: null }));
+
+      try {
+        const feedback = await analyzeWithGeminiCoach({
+          apiKey,
+          model: settings.geminiModel,
+          lang: target.record.lang,
+          promptTitle,
+          audioBlob: target.blob,
+          durationSec: target.record.metrics.durationSec,
+        });
+
+        setCaptured((prev) => {
+          const existing = prev[phase];
+          if (!existing) return prev;
+          const stats = extractFillerStatsFromFeedback(
+            feedback,
+            existing.record.metrics.durationSec,
+          );
+          return {
+            ...prev,
+            [phase]: {
+              ...existing,
+              record: {
+                ...existing.record,
+                aiFeedback: feedback,
+                metrics: {
+                  ...existing.record.metrics,
+                  fillerCount: stats.fillerCount,
+                  fillerTimestamps: stats.fillerTimestamps,
+                  fillerPerMin: stats.fillerPerMin,
+                },
+              },
+            },
+          };
+        });
+
+        if (savedToStoreRef.current) {
+          updateAttemptAiFeedback(sessionIdRef.current, target.record.id, feedback);
+        }
+      } catch (err) {
+        setAiError((prev) => ({
+          ...prev,
+          [phase]: err instanceof Error ? err.message : 'AI 诊断失败，请重试。',
+        }));
+      } finally {
+        setAiLoading((prev) => ({ ...prev, [phase]: false }));
+      }
+    },
+    [
+      settings.geminiApiKey,
+      settings.geminiModel,
+      followUpText,
+      prompt,
+      isPpt,
+      slides,
+      updateAttemptAiFeedback,
+    ],
+  );
+
+  // Auto-run AI diagnosis when entering REVIEW (or switching tabs) if API Key + privacy ready
+  useEffect(() => {
+    if (stage !== 'REVIEW' || !isAiConfigured) return;
+    const activePhase: 'try1' | 'bridge_en' | 'qa' = captured[reviewTab]
+      ? reviewTab
+      : captured.try1
+        ? 'try1'
+        : captured.bridge_en
+          ? 'bridge_en'
+          : 'qa';
+    const target = captured[activePhase];
+    if (!target || target.record.aiFeedback || aiLoading[activePhase]) return;
+    const guardKey = `${sessionIdRef.current}-${activePhase}`;
+    if (aiAutoTriggeredRef.current.has(guardKey)) return;
+    aiAutoTriggeredRef.current.add(guardKey);
+    void runAiDiagnosis(activePhase);
+  }, [stage, reviewTab, isAiConfigured, captured, aiLoading, runAiDiagnosis]);
+
+  // Auto-run AI diagnosis for Try 2 in DELTA so DeltaCard updates filler density automatically
+  useEffect(() => {
+    if (stage !== 'DELTA' || !isAiConfigured) return;
+    const target = captured.try2;
+    if (!target || target.record.aiFeedback || aiLoading.try2) return;
+    const guardKey = `${sessionIdRef.current}-try2`;
+    if (aiAutoTriggeredRef.current.has(guardKey)) return;
+    aiAutoTriggeredRef.current.add(guardKey);
+    void runAiDiagnosis('try2');
+  }, [stage, isAiConfigured, captured.try2, aiLoading.try2, runAiDiagnosis]);
+
   // Filler tagging helpers (live in REVIEW & DELTA)
   const addFillerToPhase = (phase: 'try1' | 'bridge_en' | 'qa' | 'try2', ts: number) => {
     setCaptured((prev) => {
@@ -739,6 +982,9 @@ export const DrillRoom: React.FC = () => {
     recorderRef.current = null;
     sessionIdRef.current = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     savedToStoreRef.current = false;
+    aiAutoTriggeredRef.current.clear();
+    setAiLoading({});
+    setAiError({});
     setCaptured({});
     setConclusion('');
     setKeywords(['', '', '']);
@@ -812,14 +1058,9 @@ export const DrillRoom: React.FC = () => {
   const handleCopyPrompt = async () => {
     const att = captured[reviewTab] ?? captured.try1;
     if (!att) return;
-    const text = buildOfflineCoachPrompt(
-      isBilingual || selectedLang === 'zh' ? prompt.titleZh : prompt.titleEn,
-      att.record.lang,
-      att.record.metrics,
-      att.record.conclusionLine ?? conclusion,
-      att.record.keywords,
-      goalNote,
-    );
+    const promptTitle =
+      isBilingual || selectedLang === 'zh' ? prompt.titleZh : prompt.titleEn;
+    const text = buildCoachPrompt(promptTitle, att.record.lang);
     try {
       await navigator.clipboard.writeText(text);
       setCopiedPrompt(true);
@@ -827,6 +1068,14 @@ export const DrillRoom: React.FC = () => {
     } catch {
       window.prompt('复制以下诊断提示词：', text);
     }
+  };
+
+  const handleActivateInlineAi = (phase: 'try1' | 'bridge_en' | 'qa' | 'try2') => {
+    const trimmed = inlineApiKey.trim();
+    if (!trimmed || !inlinePrivacy) return;
+    updateSettings({ geminiApiKey: trimmed, privacyAccepted: true });
+    aiAutoTriggeredRef.current.add(`${sessionIdRef.current}-${phase}`);
+    void runAiDiagnosis(phase, trimmed);
   };
 
   const shouldBlurCues =
@@ -1422,10 +1671,25 @@ export const DrillRoom: React.FC = () => {
             bridge_en: 'English',
             qa: '突袭追问 QA',
           };
-          const fillersRef = item?.record.lang === 'en' ? EN_FILLERS : ZH_FILLERS;
+          const phaseLoading = Boolean(aiLoading[currentTab]);
+          const phaseError = aiError[currentTab];
+          const reviewPromptTitle =
+            currentTab === 'qa'
+              ? followUpText || prompt.titleZh
+              : isPpt && slides[0]?.title.trim()
+                ? `PPT: ${slides.map((s) => s.title.trim() || '未命名').join(' / ')}`
+                : isBilingual || selectedLang === 'zh'
+                  ? prompt.titleZh
+                  : prompt.titleEn;
 
           return (
             <div className="flex flex-1 flex-col gap-4 pb-6">
+              {/* Concise prompt header */}
+              <div className="rounded-xl border border-border-sub bg-bg-card px-4 py-2.5 text-xs text-text-muted">
+                <span className="mr-1.5 text-accent">原题：</span>
+                <span className="text-text-main">{reviewPromptTitle}</span>
+              </div>
+
               {/* Attempt Tabs */}
               <div className="flex flex-wrap gap-2">
                 {tabs.map((t) => {
@@ -1454,6 +1718,7 @@ export const DrillRoom: React.FC = () => {
                     pauses={item.record.metrics.pauses}
                     durationSec={item.record.metrics.durationSec}
                     fillerTimestamps={item.record.metrics.fillerTimestamps}
+                    fillerCount={item.record.metrics.fillerCount}
                     audioBlob={item.blob}
                     onAddFiller={(ts) => addFillerToPhase(currentTab, ts)}
                     onUndoFiller={() => undoFillerInPhase(currentTab)}
@@ -1481,28 +1746,117 @@ export const DrillRoom: React.FC = () => {
                       </div>
                     </div>
                     <div className="rounded-xl border border-border-sub bg-bg-card p-3">
-                      <div className="text-[11px] text-text-muted">水词密度 / 分</div>
+                      <div className="text-[11px] text-text-muted">
+                        水词密度 / 分{item.record.aiFeedback ? '（AI）' : ''}
+                      </div>
                       <div className="tabular-nums mt-1 text-xl font-bold text-warn-amber">
                         {item.record.metrics.fillerPerMin.toFixed(1)}
                       </div>
                     </div>
                   </div>
 
-                  {/* Common fillers reference chips */}
-                  <div className="rounded-xl border border-border-sub bg-bg-card p-3.5">
-                    <div className="mb-2 text-xs text-text-muted">
-                      回听抓词参考（不自动识别 · 听到就按 Space 或点「标水词」）：
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {fillersRef.map((word) => (
-                        <span
-                          key={word}
-                          className="rounded-full border border-border-sub bg-bg-main px-2.5 py-1 text-xs text-text-main"
-                        >
-                          {word}
+                  {/* In-app AI Diagnosis Summary Table */}
+                  <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Sparkles className="h-4 w-4 text-accent" />
+                        <span className="text-sm font-semibold text-text-main">
+                          AI 口语诊断总结表
                         </span>
-                      ))}
+                        <span className="rounded border border-border-sub bg-bg-main px-1.5 py-0.5 text-[10px] text-text-muted">
+                          {settings.geminiModel || 'gemini-3.5-flash-lite'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        {isAiConfigured && (
+                          <button
+                            type="button"
+                            disabled={phaseLoading}
+                            onClick={() => void runAiDiagnosis(currentTab)}
+                            className="inline-flex h-7 items-center gap-1 rounded-lg border border-border-sub bg-bg-main px-2.5 text-[11px] text-text-main transition hover:border-accent disabled:opacity-50"
+                          >
+                            <RefreshCw className={`h-3 w-3 ${phaseLoading ? 'animate-spin' : ''}`} />
+                            <span>{item.record.aiFeedback ? '重新诊断' : '立即诊断'}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyPrompt()}
+                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-border-sub bg-bg-main px-2 text-[11px] text-text-muted transition hover:text-text-main"
+                          title="离线备用：复制 4 项诊断提示词"
+                        >
+                          {copiedPrompt ? (
+                            <Check className="h-3 w-3 text-good" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>{copiedPrompt ? '已复制' : '复制提示词'}</span>
+                        </button>
+                      </div>
                     </div>
+
+                    {!isAiConfigured ? (
+                      <div className="space-y-2.5 rounded-lg border border-accent/30 bg-bg-main p-3.5">
+                        <div className="flex items-center gap-1.5 text-xs font-medium text-text-main">
+                          <KeyRound className="h-3.5 w-3.5 text-accent" />
+                          <span>填入 Gemini API Key，直接自动统计水词并生成 4 项诊断表</span>
+                        </div>
+                        <input
+                          type="password"
+                          placeholder="粘贴 Gemini API Key（AIza...，仅存本地）"
+                          value={inlineApiKey}
+                          onChange={(ev) => setInlineApiKey(ev.target.value)}
+                          className="h-9 w-full rounded-lg border border-border-sub bg-bg-card px-3 text-xs text-text-main outline-none focus:border-accent"
+                        />
+                        <label className="flex cursor-pointer items-start gap-2 text-[11px] leading-relaxed text-text-muted">
+                          <input
+                            type="checkbox"
+                            checked={inlinePrivacy}
+                            onChange={(ev) => setInlinePrivacy(ev.target.checked)}
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#3B82F6]"
+                          />
+                          <span>
+                            录音直传 Gemini API（store: false）；若使用免费层 Key，按服务商条款音频可能被用于改进产品。
+                          </span>
+                        </label>
+                        <button
+                          type="button"
+                          disabled={!inlineApiKey.trim() || !inlinePrivacy}
+                          onClick={() => handleActivateInlineAi(currentTab)}
+                          className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-accent text-xs font-semibold text-white transition hover:brightness-110 disabled:opacity-40"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>启用并立即 AI 诊断</span>
+                        </button>
+                      </div>
+                    ) : phaseLoading ? (
+                      <div className="flex items-center justify-center gap-2.5 rounded-lg border border-border-sub bg-bg-main px-4 py-8 text-xs text-text-muted">
+                        <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                        <span>正在听取录音并统计水词、检查 PREP 结构…</span>
+                      </div>
+                    ) : phaseError ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-red/50 bg-warn-red/10 px-3.5 py-3 text-xs text-warn-red">
+                        <span>{phaseError}</span>
+                        <button
+                          type="button"
+                          onClick={() => void runAiDiagnosis(currentTab)}
+                          className="rounded-lg border border-warn-red/50 bg-bg-main px-2.5 py-1 text-[11px] text-text-main hover:border-warn-red"
+                        >
+                          重试
+                        </button>
+                      </div>
+                    ) : item.record.aiFeedback ? (
+                      <AiSummaryTable
+                        feedback={item.record.aiFeedback}
+                        fillerPerMin={item.record.metrics.fillerPerMin}
+                        onApplyGoal={(g) => setGoalNote(g.slice(0, 20))}
+                      />
+                    ) : (
+                      <div className="rounded-lg border border-border-sub bg-bg-main px-3 py-4 text-center text-xs text-text-muted">
+                        点击右上角「立即诊断」分析本段录音
+                      </div>
+                    )}
                   </div>
                 </>
               )}
@@ -1563,29 +1917,15 @@ export const DrillRoom: React.FC = () => {
                 )}
               </div>
 
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <button
-                  type="button"
-                  onClick={() => void handleCopyPrompt()}
-                  className="inline-flex h-11 items-center justify-center gap-1.5 rounded-xl border border-border-sub bg-bg-card px-4 text-xs font-medium text-text-main transition hover:border-accent sm:flex-1"
-                >
-                  {copiedPrompt ? (
-                    <Check className="h-4 w-4 text-good" />
-                  ) : (
-                    <Copy className="h-4 w-4" />
-                  )}
-                  <span>{copiedPrompt ? '已复制诊断提示词' : '复制离线 AI 诊断提示词'}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!goalNote.trim()}
-                  onClick={() => setStage('RETRY_2')}
-                  className="flex h-11 items-center justify-center gap-2 rounded-xl bg-accent px-5 text-sm font-semibold text-white transition hover:brightness-110 disabled:opacity-40 sm:flex-1"
-                >
-                  <span>同题重讲 Try 2</span>
-                  <ArrowRight className="h-4 w-4" />
-                </button>
-              </div>
+              <button
+                type="button"
+                disabled={!goalNote.trim()}
+                onClick={() => setStage('RETRY_2')}
+                className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-accent px-5 text-sm font-semibold text-white transition hover:brightness-110 disabled:opacity-40"
+              >
+                <span>同题重讲 Try 2</span>
+                <ArrowRight className="h-4 w-4" />
+              </button>
             </div>
           );
         })()}
@@ -1646,6 +1986,7 @@ export const DrillRoom: React.FC = () => {
                     pauses={baseItem.record.metrics.pauses}
                     durationSec={baseItem.record.metrics.durationSec}
                     fillerTimestamps={baseItem.record.metrics.fillerTimestamps}
+                    fillerCount={baseItem.record.metrics.fillerCount}
                     audioBlob={baseItem.blob}
                     readOnly
                     compact
@@ -1658,14 +1999,50 @@ export const DrillRoom: React.FC = () => {
                     pauses={retryItem.record.metrics.pauses}
                     durationSec={retryItem.record.metrics.durationSec}
                     fillerTimestamps={retryItem.record.metrics.fillerTimestamps}
+                    fillerCount={retryItem.record.metrics.fillerCount}
                     audioBlob={retryItem.blob}
                     onAddFiller={(ts) => addFillerToPhase('try2', ts)}
                     onUndoFiller={() => undoFillerInPhase('try2')}
                     compact
-                    label="Try 2 重讲（可打标）"
+                    label="Try 2 重讲"
                   />
                 )}
               </div>
+
+              {/* Try 2 AI Coach summary card */}
+              {retryItem && isAiConfigured && (
+                <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-text-main">
+                      <Sparkles className="h-4 w-4 text-accent" />
+                      Try 2 AI 诊断总结表
+                    </span>
+                    <button
+                      type="button"
+                      disabled={Boolean(aiLoading.try2)}
+                      onClick={() => void runAiDiagnosis('try2')}
+                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-border-sub bg-bg-main px-2.5 text-[11px] text-text-main hover:border-accent disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${aiLoading.try2 ? 'animate-spin' : ''}`} />
+                      <span>{retryItem.record.aiFeedback ? '重新诊断' : '立即诊断'}</span>
+                    </button>
+                  </div>
+                  {aiLoading.try2 ? (
+                    <div className="flex items-center justify-center gap-2 rounded-lg border border-border-sub bg-bg-main py-6 text-xs text-text-muted">
+                      <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                      <span>正在分析 Try 2 并自动更新对比表水词数据…</span>
+                    </div>
+                  ) : aiError.try2 ? (
+                    <div className="text-xs text-warn-red">{aiError.try2}</div>
+                  ) : retryItem.record.aiFeedback ? (
+                    <AiSummaryTable
+                      feedback={retryItem.record.aiFeedback}
+                      fillerPerMin={retryItem.record.metrics.fillerPerMin}
+                      compact
+                    />
+                  ) : null}
+                </div>
+              )}
 
               <div className="mt-2 flex flex-col gap-2 sm:flex-row">
                 <button

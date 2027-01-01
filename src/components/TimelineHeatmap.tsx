@@ -7,6 +7,7 @@ interface TimelineHeatmapProps {
   pauses: PauseSegment[];
   durationSec: number;
   fillerTimestamps: number[];
+  fillerCount?: number;
   audioBlob?: Blob | null;
   missingAudioMessage?: string;
   readOnly?: boolean;
@@ -26,6 +27,7 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
   pauses,
   durationSec,
   fillerTimestamps,
+  fillerCount,
   audioBlob,
   missingAudioMessage,
   readOnly = false,
@@ -189,19 +191,20 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
             <button
               type="button"
               onClick={handleManualTag}
-              className="inline-flex h-8 items-center gap-1 rounded-lg border border-warn-amber/50 bg-warn-amber/10 px-2.5 text-xs font-medium text-warn-amber transition hover:bg-warn-amber/20"
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-border-sub bg-bg-main px-2 text-[11px] text-text-muted transition hover:border-warn-amber/50 hover:text-warn-amber"
+              title="可选：回听时手动补标水词位置"
             >
-              <Flag className="h-3.5 w-3.5" />
-              <span>标水词 (+1)</span>
+              <Flag className="h-3 w-3" />
+              <span>补标 (+1)</span>
             </button>
             {onUndoFiller && fillerTimestamps.length > 0 && (
               <button
                 type="button"
                 onClick={onUndoFiller}
-                className="inline-flex h-8 items-center gap-1 rounded-lg border border-border-sub bg-bg-main px-2 text-xs text-text-muted transition hover:text-text-main"
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-border-sub bg-bg-main px-2 text-[11px] text-text-muted transition hover:text-text-main"
                 title="撤销上一个水词标记"
               >
-                <Undo2 className="h-3.5 w-3.5" />
+                <Undo2 className="h-3 w-3" />
                 <span>撤销</span>
               </button>
             )}
@@ -287,10 +290,10 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
           </span>
           <span className="inline-flex items-center gap-1">
             <span className="h-2 w-2 rounded-full bg-warn-amber" />
-            水词标记 ({fillerTimestamps.length})
+            水词统计 ({fillerCount ?? fillerTimestamps.length})
           </span>
           {!readOnly && isPlaying && (
-            <span className="text-text-main">按空格键 Space 实时打标</span>
+            <span className="text-text-main">按空格键 Space 可手动补标</span>
           )}
         </div>
         {hoverPause && (

@@ -43,8 +43,17 @@ export interface AttemptMetrics {
 }
 
 export interface AiFeedback {
-  fillers: { word: string; count: number; quote: string }[];
-  prepCheck: { point: boolean; reason: boolean; example: boolean; summary: boolean };
+  fillers: { word: string; count: number; quote: string; timestampsSec?: number[] }[];
+  prepCheck: {
+    point: boolean;
+    reason: boolean;
+    example: boolean;
+    summary: boolean;
+    pointNote?: string;
+    reasonNote?: string;
+    exampleNote?: string;
+    summaryNote?: string;
+  };
   upgrades: { original: string; naturalRewrite: string; tip: string }[];
   shockFollowUp: string;
 }

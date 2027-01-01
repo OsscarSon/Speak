@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, Loader2, Sparkles, Trash2, X } from 'lucide-react';
 import { getAudioBlob } from '../lib/db';
+import { analyzeWithGeminiCoach } from '../lib/geminiCoach';
 import { useDrillStore } from '../store/useDrillStore';
-import type { AttemptRecord, DrillMode, DrillSession } from '../types';
+import type { AiFeedback, AttemptRecord, DrillMode, DrillSession } from '../types';
 import { DeltaCard } from './DeltaCard';
 import { TimelineHeatmap } from './TimelineHeatmap';
 
@@ -124,18 +125,114 @@ const PHASE_LABELS: Record<AttemptRecord['phase'], string> = {
   try2: 'Try 2 重讲',
 };
 
+const HistoryAiTable: React.FC<{ feedback: AiFeedback; fillerPerMin: number }> = ({
+  feedback,
+  fillerPerMin,
+}) => {
+  const totalFillers = feedback.fillers.reduce((sum, f) => sum + f.count, 0);
+  const prepRows = [
+    { key: '观点 Point', ok: feedback.prepCheck.point, note: feedback.prepCheck.pointNote },
+    { key: '原因 Reason', ok: feedback.prepCheck.reason, note: feedback.prepCheck.reasonNote },
+    { key: '例子 Example', ok: feedback.prepCheck.example, note: feedback.prepCheck.exampleNote },
+    { key: '总结 Summary', ok: feedback.prepCheck.summary, note: feedback.prepCheck.summaryNote },
+  ];
+
+  return (
+    <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-3.5 text-xs">
+      <div className="flex items-center justify-between">
+        <span className="inline-flex items-center gap-1.5 font-semibold text-text-main">
+          <Sparkles className="h-3.5 w-3.5 text-accent" />
+          AI 诊断总结表
+        </span>
+        <span className="tabular-nums text-[11px] text-warn-amber">
+          水词 {totalFillers} 次 · {fillerPerMin.toFixed(1)}/分
+        </span>
+      </div>
+
+      {/* 1. Fillers */}
+      <div className="overflow-hidden rounded-lg border border-border-sub bg-bg-main">
+        <div className="border-b border-border-sub px-2.5 py-1.5 text-[11px] font-medium text-text-muted">
+          1. 水词 / 口头禅统计
+        </div>
+        {feedback.fillers.length === 0 ? (
+          <div className="px-2.5 py-2 text-good">✓ 未检测到明显水词</div>
+        ) : (
+          <div className="divide-y divide-border-sub">
+            {feedback.fillers.map((item, i) => (
+              <div key={i} className="grid grid-cols-[64px_44px_1fr] items-start gap-2 px-2.5 py-1.5">
+                <span className="font-medium text-warn-amber">{item.word}</span>
+                <span className="tabular-nums text-text-main">{item.count} 次</span>
+                <span className="text-text-muted">{item.quote || '—'}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 2. PREP */}
+      <div className="overflow-hidden rounded-lg border border-border-sub bg-bg-main">
+        <div className="border-b border-border-sub px-2.5 py-1.5 text-[11px] font-medium text-text-muted">
+          2. PREP 结构检查
+        </div>
+        <div className="divide-y divide-border-sub">
+          {prepRows.map((row) => (
+            <div key={row.key} className="grid grid-cols-[88px_28px_1fr] items-start gap-2 px-2.5 py-1.5">
+              <span className="text-text-main">{row.key}</span>
+              <span className={row.ok ? 'text-good' : 'text-warn-red'}>
+                {row.ok ? <Check className="h-3.5 w-3.5" /> : <X className="h-3.5 w-3.5" />}
+              </span>
+              <span className="text-text-muted">{row.note || (row.ok ? '到位' : '需补充')}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* 3. Upgrades */}
+      {feedback.upgrades.length > 0 && (
+        <div className="overflow-hidden rounded-lg border border-border-sub bg-bg-main">
+          <div className="border-b border-border-sub px-2.5 py-1.5 text-[11px] font-medium text-text-muted">
+            3. 口语表达升级
+          </div>
+          <div className="divide-y divide-border-sub">
+            {feedback.upgrades.map((u, i) => (
+              <div key={i} className="space-y-1 px-2.5 py-2">
+                <div className="text-text-muted line-through decoration-warn-red/60">{u.original}</div>
+                <div className="font-medium text-good">→ {u.naturalRewrite}</div>
+                {u.tip && <div className="text-[11px] text-text-muted">{u.tip}</div>}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 4. Shock follow-up */}
+      {feedback.shockFollowUp && (
+        <div className="rounded-lg border border-warn-amber/40 bg-warn-amber/10 px-3 py-2">
+          <div className="text-[10px] font-medium text-warn-amber">4. 逻辑漏洞刁钻追问</div>
+          <div className="mt-0.5 font-medium text-text-main">{feedback.shockFollowUp}</div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 const ExpandedSessionPanel: React.FC<ExpandedSessionPanelProps> = ({ session }) => {
+  const { settings, updateAttemptAiFeedback } = useDrillStore();
   const [selectedAttemptId, setSelectedAttemptId] = useState<string>(
     session.attempts[0]?.id ?? '',
   );
   const [blob, setBlob] = useState<Blob | null>(null);
   const [loading, setLoading] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
 
   const activeAttempt =
     session.attempts.find((a) => a.id === selectedAttemptId) ?? session.attempts[0];
   const { base, retry } = getCompareAttempts(session);
+  const canRunAi = Boolean(settings.geminiApiKey.trim() && settings.privacyAccepted);
 
   useEffect(() => {
+    setAiError(null);
     let cancelled = false;
     const blobId = activeAttempt?.audioBlobId;
     if (!blobId) {
@@ -162,6 +259,27 @@ const ExpandedSessionPanel: React.FC<ExpandedSessionPanelProps> = ({ session }) 
     };
   }, [activeAttempt?.audioBlobId]);
 
+  const handleRunBackfillAi = async () => {
+    if (!activeAttempt || !blob || !canRunAi) return;
+    setAiLoading(true);
+    setAiError(null);
+    try {
+      const feedback = await analyzeWithGeminiCoach({
+        apiKey: settings.geminiApiKey,
+        model: settings.geminiModel,
+        lang: activeAttempt.lang,
+        promptTitle: session.promptTitle,
+        audioBlob: blob,
+        durationSec: activeAttempt.metrics.durationSec,
+      });
+      updateAttemptAiFeedback(session.id, activeAttempt.id, feedback);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'AI 补跑诊断失败。');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
   if (!activeAttempt) return null;
 
   return (
@@ -182,28 +300,45 @@ const ExpandedSessionPanel: React.FC<ExpandedSessionPanelProps> = ({ session }) 
         />
       )}
 
-      <div className="flex flex-wrap gap-1.5">
-        {session.attempts.map((att) => (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-1.5">
+          {session.attempts.map((att) => (
+            <button
+              key={att.id}
+              type="button"
+              onClick={() => setSelectedAttemptId(att.id)}
+              className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                att.id === activeAttempt.id
+                  ? 'border-accent bg-accent/15 text-accent'
+                  : 'border-border-sub bg-bg-card text-text-muted hover:text-text-main'
+              }`}
+            >
+              {PHASE_LABELS[att.phase]} ({att.lang.toUpperCase()})
+            </button>
+          ))}
+        </div>
+
+        {!activeAttempt.aiFeedback && blob && canRunAi && (
           <button
-            key={att.id}
             type="button"
-            onClick={() => setSelectedAttemptId(att.id)}
-            className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
-              att.id === activeAttempt.id
-                ? 'border-accent bg-accent/15 text-accent'
-                : 'border-border-sub bg-bg-card text-text-muted hover:text-text-main'
-            }`}
+            disabled={aiLoading}
+            onClick={() => void handleRunBackfillAi()}
+            className="inline-flex h-7 items-center gap-1 rounded-lg bg-accent px-2.5 text-[11px] font-medium text-white transition hover:brightness-110 disabled:opacity-60"
           >
-            {PHASE_LABELS[att.phase]} ({att.lang.toUpperCase()})
+            {aiLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+            <span>{aiLoading ? '诊断中…' : 'AI 补跑诊断'}</span>
           </button>
-        ))}
+        )}
       </div>
+
+      {aiError && <div className="text-xs text-warn-red">{aiError}</div>}
 
       <TimelineHeatmap
         rmsTimeline={activeAttempt.metrics.rmsTimeline}
         pauses={activeAttempt.metrics.pauses}
         durationSec={activeAttempt.metrics.durationSec}
         fillerTimestamps={activeAttempt.metrics.fillerTimestamps}
+        fillerCount={activeAttempt.metrics.fillerCount}
         audioBlob={loading ? null : blob}
         missingAudioMessage={
           loading
@@ -214,6 +349,13 @@ const ExpandedSessionPanel: React.FC<ExpandedSessionPanelProps> = ({ session }) 
         compact
         label={`${PHASE_LABELS[activeAttempt.phase]} · ${activeAttempt.metrics.durationSec.toFixed(1)}s`}
       />
+
+      {activeAttempt.aiFeedback && (
+        <HistoryAiTable
+          feedback={activeAttempt.aiFeedback}
+          fillerPerMin={activeAttempt.metrics.fillerPerMin}
+        />
+      )}
     </div>
   );
 };

@@ -6,7 +6,9 @@ import {
   enforceAudioRetention,
 } from '../lib/db';
 import { computeFillerPerMin } from '../lib/audioEngine';
+import { extractFillerStatsFromFeedback } from '../lib/geminiCoach';
 import type {
+  AiFeedback,
   AppSettings,
   DrillMode,
   DrillSession,
@@ -154,6 +156,11 @@ export interface DrillStoreState {
     attemptId: string,
     fillerTimestamps: number[],
   ) => void;
+  updateAttemptAiFeedback: (
+    sessionId: string,
+    attemptId: string,
+    aiFeedback: AiFeedback,
+  ) => void;
   deleteSession: (sessionId: string) => Promise<void>;
 
   runAudioCleanup: () => Promise<string[]>;
@@ -254,6 +261,34 @@ export const useDrillStore = create<DrillStoreState>((set, get) => ({
               fillerCount,
               fillerTimestamps: sorted,
               fillerPerMin: computeFillerPerMin(fillerCount, attempt.metrics.durationSec),
+            },
+          };
+        }),
+      };
+    });
+    safeWriteJson(SESSIONS_KEY, next);
+    set({ sessions: next });
+  },
+
+  updateAttemptAiFeedback: (sessionId, attemptId, aiFeedback) => {
+    const next = get().sessions.map((session) => {
+      if (session.id !== sessionId) return session;
+      return {
+        ...session,
+        attempts: session.attempts.map((attempt) => {
+          if (attempt.id !== attemptId) return attempt;
+          const stats = extractFillerStatsFromFeedback(
+            aiFeedback,
+            attempt.metrics.durationSec,
+          );
+          return {
+            ...attempt,
+            aiFeedback,
+            metrics: {
+              ...attempt.metrics,
+              fillerCount: stats.fillerCount,
+              fillerTimestamps: stats.fillerTimestamps,
+              fillerPerMin: stats.fillerPerMin,
             },
           };
         }),
