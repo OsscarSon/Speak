@@ -9,6 +9,37 @@ export const GEMINI_MODEL_PRESETS = [
   { id: 'gemini-helium', label: 'gemini-helium（更强推理）' },
 ] as const;
 
+export const COACH_SYSTEM_PROMPT = `You are a strict, concise bilingual speaking coach evaluating a spoken audio recording.
+Listen carefully to the raw audio—do NOT smooth out or skip filler sounds.
+Detect actual fillers:
+- For Chinese (zh): 呃, 啊, 额, 就是, 然后, 那个, 对吧, 其实, 嗯
+- For English (en): uh, um, er, like, actually, basically, you know, I think, very, good (when overused as crutch words)
+Output ONLY valid JSON matching the exact schema below, with no markdown fences or extra prose:
+{
+  "fillers": [
+    { "word": "string", "count": 0, "quote": "short excerpt where it appeared" }
+  ],
+  "prepCheck": {
+    "point": true,
+    "reason": true,
+    "example": false,
+    "summary": true
+  },
+  "upgrades": [
+    {
+      "original": "exact stiff/wordy spoken sentence",
+      "naturalRewrite": "concise natural spoken rewrite (no essay tone)",
+      "tip": "brief reason under 18 chars/words"
+    },
+    {
+      "original": "second stiff/wordy spoken sentence",
+      "naturalRewrite": "concise natural spoken rewrite",
+      "tip": "brief reason under 18 chars/words"
+    }
+  ],
+  "shockFollowUp": "one sharp follow-up question targeting the weakest gap in this answer, under 25 Chinese chars or 20 English words"
+}`;
+
 export interface GeminiCoachRequest {
   apiKey: string;
   model: string;
@@ -78,18 +109,13 @@ const AI_FEEDBACK_SCHEMA = {
   properties: {
     fillers: {
       type: 'array',
-      description: '明显的水词/口头禅统计列表；若确实没有则返回空数组 []',
+      description: 'Detected filler/crutch words in raw audio; return [] if none.',
       items: {
         type: 'object',
         properties: {
-          word: { type: 'string', description: '水词或口头禅本身' },
-          count: { type: 'integer', description: '该水词在整段音频中实际出现的总次数' },
-          quote: { type: 'string', description: '包含该水词的简短原话片段' },
-          timestampsSec: {
-            type: 'array',
-            items: { type: 'number' },
-            description: '每次出现的大致秒数位置（听不清精确时间可留空数组）',
-          },
+          word: { type: 'string' },
+          count: { type: 'integer' },
+          quote: { type: 'string' },
         },
         required: ['word', 'count', 'quote'],
       },
@@ -97,34 +123,28 @@ const AI_FEEDBACK_SCHEMA = {
     prepCheck: {
       type: 'object',
       properties: {
-        point: { type: 'boolean', description: '观点是否到位' },
-        pointNote: { type: 'string', description: '观点评价（一句话，直白指出问题或到位原因）' },
-        reason: { type: 'boolean', description: '原因是否到位' },
-        reasonNote: { type: 'string', description: '原因评价（一句话）' },
-        example: { type: 'boolean', description: '例子是否到位' },
-        exampleNote: { type: 'string', description: '例子评价（一句话）' },
-        summary: { type: 'boolean', description: '总结是否到位' },
-        summaryNote: { type: 'string', description: '总结评价（一句话）' },
+        point: { type: 'boolean' },
+        reason: { type: 'boolean' },
+        example: { type: 'boolean' },
+        summary: { type: 'boolean' },
       },
-      required: ['point', 'pointNote', 'reason', 'reasonNote', 'example', 'exampleNote', 'summary', 'summaryNote'],
+      required: ['point', 'reason', 'example', 'summary'],
     },
     upgrades: {
       type: 'array',
       maxItems: 2,
-      description: '挑出 2 句最啰嗦或最中式/生硬的表达并改写成自然干脆的日常口语',
       items: {
         type: 'object',
         properties: {
-          original: { type: 'string', description: '原话片段' },
-          naturalRewrite: { type: 'string', description: '1 句自然干脆的日常口语改写' },
-          tip: { type: 'string', description: '一句话说明改了什么' },
+          original: { type: 'string' },
+          naturalRewrite: { type: 'string' },
+          tip: { type: 'string' },
         },
         required: ['original', 'naturalRewrite', 'tip'],
       },
     },
     shockFollowUp: {
       type: 'string',
-      description: '针对逻辑最薄弱漏洞的 1 个刁钻追问（中文 ≤25 字 / 英文 ≤20 词）',
     },
   },
   required: ['fillers', 'prepCheck', 'upgrades', 'shockFollowUp'],
@@ -255,19 +275,19 @@ export async function analyzeWithGeminiCoach(
   const mimeType = normalizeAudioMimeType(request.audioBlob.type);
   const base64Audio = await blobToBase64(request.audioBlob);
 
-  const durationHint =
+  const durationLine =
     typeof request.durationSec === 'number' && Number.isFinite(request.durationSec)
-      ? `\n\n（附加信息：本段录音时长约 ${request.durationSec.toFixed(1)} 秒。请务必认真逐句听取音频，统计真实出现的水词/口头禅次数及大致秒数 timestampsSec；只返回严格符合 JSON Schema 的 JSON，不要客套或 Markdown 代码块。）`
-      : '\n\n（请务必认真逐句听取音频，统计真实出现的水词/口头禅次数及大致秒数 timestampsSec；只返回严格符合 JSON Schema 的 JSON，不要客套或 Markdown 代码块。）';
-
-  const promptText = `${buildCoachPrompt(request.promptTitle, request.lang)}${durationHint}`;
+      ? `\nDuration: ${request.durationSec.toFixed(1)}s`
+      : '';
+  const userText = `Language: ${request.lang}\nPrompt: ${request.promptTitle}${durationLine}`;
 
   try {
     const ai = new GoogleGenAI({ apiKey });
     const interaction = await ai.interactions.create({
       model,
+      system_instruction: COACH_SYSTEM_PROMPT,
       input: [
-        { type: 'text', text: promptText },
+        { type: 'text', text: userText },
         {
           type: 'audio',
           data: base64Audio,
