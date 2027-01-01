@@ -1437,7 +1437,14 @@ export const DrillRoom: React.FC = () => {
       {/* Minimal Top Bar */}
       <div className="flex items-center justify-between px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-2">
         <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-text-muted">
-          <span className="h-2 w-2 rounded-full bg-accent" />
+          {SPEAKING_STAGES.includes(stage) && !(stage === 'SHOCK_QA' && qaPhase === 'countdown') ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-warn-red/40 bg-warn-red/12 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-warn-red">
+              <span className="rec-dot h-1.5 w-1.5 rounded-full bg-warn-red" />
+              REC
+            </span>
+          ) : (
+            <span className="h-2 w-2 rounded-full bg-accent shadow-[0_0_8px_rgba(59,130,246,0.7)]" />
+          )}
           <span>
             {roundKind === 'placement' && '跳级测试 · '}
             {roundKind === 'stage' && `Stage ${roundStageNum} · `}
@@ -1650,7 +1657,7 @@ export const DrillRoom: React.FC = () => {
             <button
               type="button"
               onClick={() => setStage('SPEAK_1')}
-              className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-accent text-sm font-semibold text-white transition hover:brightness-110"
+              className="studio-btn-primary flex h-12 w-full items-center justify-center gap-2 rounded-xl text-sm font-semibold text-white"
             >
               <span>跳过倒计时，立刻开讲</span>
               <ArrowRight className="h-4 w-4" />
@@ -1809,7 +1816,7 @@ export const DrillRoom: React.FC = () => {
             )}
 
             <div className="flex flex-col items-center pt-2 text-center">
-              <div className="tabular-nums text-7xl font-bold tracking-tight text-text-main sm:text-8xl">
+              <div className="tabular-nums text-7xl font-bold tracking-tight text-text-main drop-shadow-[0_0_28px_rgba(59,130,246,0.2)] sm:text-8xl">
                 {remainSec}
                 <span className="ml-1 text-2xl font-medium text-text-muted">s</span>
               </div>
@@ -1822,29 +1829,45 @@ export const DrillRoom: React.FC = () => {
                   <button
                     type="button"
                     onClick={handleNextSlide}
-                    className="rounded-lg border border-border-sub bg-bg-card px-3 py-1 font-medium text-text-main hover:border-accent"
+                    className="studio-card rounded-lg px-3 py-1 font-medium text-text-main hover:border-accent"
                   >
                     {slideIdx < slides.length - 1 ? '下一页' : '结束展示'}
                   </button>
                 </div>
               )}
 
-              <div className="mt-4 h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-bg-card">
-                <div
-                  className={`h-full transition-all duration-150 ${
+              {/* 20-segment Studio VU Meter */}
+              <div
+                aria-hidden="true"
+                className="mt-5 flex w-full max-w-xs items-center gap-1 rounded-full border border-white/[0.06] bg-[#080A0E]/90 px-2.5 py-2 shadow-[inset_0_1px_6px_rgba(0,0,0,0.6)]"
+              >
+                {Array.from({ length: 20 }).map((_, idx) => {
+                  const litCount = Math.round(liveRms * 20);
+                  const isLit = idx < litCount;
+                  const segColor =
                     silenceSec >= 4.0
-                      ? 'bg-warn-red'
+                      ? 'bg-warn-red shadow-[0_0_6px_rgba(239,68,68,0.6)]'
                       : silenceSec >= 2.5
-                        ? 'bg-warn-amber'
-                        : 'bg-accent'
-                  }`}
-                  style={{ width: `${Math.max(2, Math.round(liveRms * 100))}%` }}
-                />
+                        ? 'bg-warn-amber shadow-[0_0_6px_rgba(245,158,11,0.5)]'
+                        : idx >= 16
+                          ? 'bg-warn-red'
+                          : idx >= 12
+                            ? 'bg-warn-amber'
+                            : 'bg-accent shadow-[0_0_6px_rgba(59,130,246,0.45)]';
+                  return (
+                    <span
+                      key={idx}
+                      className={`h-2 flex-1 rounded-[2px] transition-all duration-100 ${
+                        isLit ? segColor : 'bg-white/[0.07]'
+                      }`}
+                    />
+                  );
+                })}
               </div>
             </div>
 
             {/* Prompt & Cues */}
-            <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-5 text-center">
+            <div className="studio-card space-y-3 rounded-2xl p-5 text-center">
               <h2 className="text-lg font-semibold leading-snug text-text-main sm:text-xl">
                 {activeTitle}
               </h2>
@@ -1934,7 +1957,7 @@ export const DrillRoom: React.FC = () => {
               </div>
             )}
 
-            {/* PREP 4-segment lights (hidden in Stage 0 & Stage 5) */}
+            {/* PREP 4-segment glowing console pads */}
             {effectiveCfg.showPrepLights ? (
               <div className="grid grid-cols-4 gap-2 pt-2">
                 {PREP_LIGHTS.map((seg) => {
@@ -1943,14 +1966,20 @@ export const DrillRoom: React.FC = () => {
                   return (
                     <div
                       key={seg.labelEn}
-                      className={`rounded-lg border px-2 py-2.5 text-center transition ${
+                      className={`relative overflow-hidden rounded-xl border px-2 py-2.5 text-center transition-all ${
                         active
-                          ? 'border-accent bg-accent/15 text-text-main'
+                          ? 'studio-card-active text-text-main'
                           : passed
-                            ? 'border-border-sub bg-bg-card text-text-muted/60'
-                            : 'border-border-sub bg-bg-card/40 text-text-muted'
+                            ? 'border-white/[0.04] bg-[#0F131A]/70 text-text-muted/55'
+                            : 'border-white/[0.06] bg-[#12161E]/60 text-text-muted'
                       }`}
                     >
+                      {active && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute inset-x-3 top-0 h-[2px] rounded-full bg-accent shadow-[0_0_10px_#3B82F6]"
+                        />
+                      )}
                       <div className="text-xs font-semibold">
                         {seg.labelZh} / {seg.labelEn}
                       </div>
@@ -2070,17 +2099,32 @@ export const DrillRoom: React.FC = () => {
             </div>
 
             {qaPhase === 'recording' && (
-              <div className="h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-bg-card">
-                <div
-                  className={`h-full transition-all duration-150 ${
+              <div
+                aria-hidden="true"
+                className="flex w-full max-w-xs items-center gap-1 rounded-full border border-white/[0.06] bg-[#080A0E]/90 px-2.5 py-2 shadow-[inset_0_1px_6px_rgba(0,0,0,0.6)]"
+              >
+                {Array.from({ length: 20 }).map((_, idx) => {
+                  const litCount = Math.round(liveRms * 20);
+                  const isLit = idx < litCount;
+                  const segColor =
                     silenceSec >= 4.0
                       ? 'bg-warn-red'
                       : silenceSec >= 2.5
                         ? 'bg-warn-amber'
-                        : 'bg-accent'
-                  }`}
-                  style={{ width: `${Math.max(2, Math.round(liveRms * 100))}%` }}
-                />
+                        : idx >= 16
+                          ? 'bg-warn-red'
+                          : idx >= 12
+                            ? 'bg-warn-amber'
+                            : 'bg-accent';
+                  return (
+                    <span
+                      key={idx}
+                      className={`h-2 flex-1 rounded-[2px] transition-all duration-100 ${
+                        isLit ? segColor : 'bg-white/[0.07]'
+                      }`}
+                    />
+                  );
+                })}
               </div>
             )}
           </div>
@@ -2184,9 +2228,9 @@ export const DrillRoom: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* PREP 4-item self-check */}
-                  <div className="rounded-xl border border-border-sub bg-bg-card p-3.5">
-                    <div className="mb-2 text-xs font-semibold text-text-main">
+                  {/* PREP 4-item tactile self-check pads */}
+                  <div className="studio-card rounded-2xl p-3.5">
+                    <div className="mb-2.5 text-xs font-semibold text-text-main">
                       PREP 4 项自检{roundKind === 'stage' && roundStageNum === 1 ? '（Stage 1 至少勾 3 项）' : ''}
                     </div>
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -2195,31 +2239,37 @@ export const DrillRoom: React.FC = () => {
                         ['reason', '原因 Reason'],
                         ['example', '例子 Example'],
                         ['summary', '总结 Summary'],
-                      ] as const).map(([key, label]) => (
-                        <label
-                          key={key}
-                          className={`flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-2 text-xs transition ${
-                            prepSelfCheck[key]
-                              ? 'border-good/50 bg-good/10 text-good'
-                              : 'border-border-sub bg-bg-main text-text-muted'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={prepSelfCheck[key]}
-                            onChange={(ev) =>
-                              setPrepSelfCheck((prev) => ({ ...prev, [key]: ev.target.checked }))
+                      ] as const).map(([key, label]) => {
+                        const checked = prepSelfCheck[key];
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() =>
+                              setPrepSelfCheck((prev) => ({ ...prev, [key]: !prev[key] }))
                             }
-                            className="h-3.5 w-3.5 accent-[#22C55E]"
-                          />
-                          <span>{label}</span>
-                        </label>
-                      ))}
+                            className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-xs font-medium transition ${
+                              checked
+                                ? 'border-good/55 bg-good/12 text-good shadow-[0_0_12px_-4px_rgba(34,197,94,0.45)]'
+                                : 'border-white/[0.06] bg-bg-main/80 text-text-muted hover:text-text-main'
+                            }`}
+                          >
+                            <span>{label}</span>
+                            <span
+                              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+                                checked ? 'border-good bg-good text-[#0B0D10]' : 'border-white/15'
+                              }`}
+                            >
+                              {checked && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
                   {/* In-app AI Coach Summary Table */}
-                  <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-4">
+                  <div className="studio-card space-y-3 rounded-2xl p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <Sparkles className="h-4 w-4 text-accent" />
@@ -2272,17 +2322,24 @@ export const DrillRoom: React.FC = () => {
                           onChange={(ev) => setInlineApiKey(ev.target.value)}
                           className="h-9 w-full rounded-lg border border-border-sub bg-bg-card px-3 text-xs text-text-main outline-none focus:border-accent"
                         />
-                        <label className="flex cursor-pointer items-start gap-2 text-[11px] leading-relaxed text-text-muted">
-                          <input
-                            type="checkbox"
-                            checked={inlinePrivacy}
-                            onChange={(ev) => setInlinePrivacy(ev.target.checked)}
-                            className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#3B82F6]"
-                          />
+                        <button
+                          type="button"
+                          onClick={() => setInlinePrivacy((v) => !v)}
+                          className="flex w-full items-start gap-2.5 text-left text-[11px] leading-relaxed text-text-muted"
+                        >
+                          <span
+                            className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
+                              inlinePrivacy
+                                ? 'border-accent bg-accent text-white'
+                                : 'border-white/20 bg-bg-card'
+                            }`}
+                          >
+                            {inlinePrivacy && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                          </span>
                           <span>
                             录音直传 Gemini API（store: false）；若使用免费层 Key，按服务商条款音频可能被用于改进产品。
                           </span>
-                        </label>
+                        </button>
                         <button
                           type="button"
                           disabled={!inlineApiKey.trim() || !inlinePrivacy}
@@ -2388,7 +2445,7 @@ export const DrillRoom: React.FC = () => {
                   type="button"
                   disabled={!goalNote.trim()}
                   onClick={() => setStage('RETRY_2')}
-                  className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-accent px-5 text-sm font-semibold text-white transition hover:brightness-110 disabled:opacity-40"
+                  className="studio-btn-primary flex h-12 w-full items-center justify-center gap-2 rounded-xl px-5 text-sm font-semibold text-white disabled:opacity-40"
                 >
                   <span>同题重讲 Try 2</span>
                   <ArrowRight className="h-4 w-4" />
@@ -2398,7 +2455,7 @@ export const DrillRoom: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setStage('DELTA')}
-                    className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-accent px-5 text-sm font-semibold text-white transition hover:brightness-110"
+                    className="studio-btn-primary flex h-12 flex-1 items-center justify-center gap-2 rounded-xl px-5 text-sm font-semibold text-white"
                   >
                     <span>{roundKind === 'placement' ? '查看跳级评估' : '完成本轮看结果'}</span>
                     <ArrowRight className="h-4 w-4" />
@@ -2407,7 +2464,7 @@ export const DrillRoom: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setStage('RETRY_2')}
-                      className="inline-flex h-12 items-center justify-center rounded-xl border border-border-sub bg-bg-card px-5 text-sm font-medium text-text-main transition hover:border-accent"
+                      className="studio-card inline-flex h-12 items-center justify-center rounded-xl px-5 text-sm font-medium text-text-main transition hover:border-accent"
                     >
                       再练一遍 (Try 2)
                     </button>

@@ -146,7 +146,7 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
   const playheadPct = Math.min(100, Math.max(0, (currentTime / safeDuration) * 100));
 
   return (
-    <div className="rounded-xl border border-border-sub bg-bg-card p-3.5">
+    <div className="studio-card rounded-2xl p-3.5">
       {audioUrl && (
         <audio
           ref={audioRef}
@@ -169,13 +169,13 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
             <button
               type="button"
               onClick={handleTogglePlay}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3 text-xs font-medium text-white transition hover:brightness-110"
+              className="studio-btn-primary inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium text-white"
             >
               {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
               <span>{isPlaying ? '暂停' : '回听'}</span>
             </button>
           ) : (
-            <span className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-sub bg-bg-main px-2.5 text-xs text-text-muted">
+            <span className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/[0.08] bg-bg-main/80 px-3 text-xs text-text-muted">
               <VolumeX className="h-3.5 w-3.5" />
               <span>{missingAudioMessage || '暂无音频文件'}</span>
             </span>
@@ -216,22 +216,29 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
       <div
         ref={trackRef}
         onClick={handleSeekClick}
-        className={`relative w-full select-none overflow-hidden rounded-lg border border-border-sub bg-bg-main ${
+        className={`relative w-full select-none overflow-hidden rounded-xl border border-white/[0.06] bg-[#080A0E] shadow-[inset_0_2px_10px_rgba(0,0,0,0.5)] ${
           compact ? 'h-16' : 'h-24'
         } ${audioUrl ? 'cursor-pointer' : 'cursor-default'}`}
       >
+        {/* Subtle vertical time grid hairlines */}
+        <div aria-hidden="true" className="pointer-events-none absolute inset-0 flex justify-evenly">
+          <div className="h-full w-px bg-white/[0.03]" />
+          <div className="h-full w-px bg-white/[0.03]" />
+          <div className="h-full w-px bg-white/[0.03]" />
+        </div>
+
         {/* RMS bars */}
-        <div className="absolute inset-0 flex items-center gap-px px-1">
+        <div className="absolute inset-0 flex items-center gap-px px-1.5">
           {bars.map((val, idx) => {
             const clamped = Math.min(1, Math.max(0.03, Number.isFinite(val) ? val : 0.03));
             const heightPct = Math.round(10 + clamped * 82);
             return (
               <div
                 key={idx}
-                className="flex-1 rounded-[1px] bg-accent/55 transition-colors"
+                className="flex-1 rounded-full bg-gradient-to-t from-blue-600/50 via-accent to-sky-300/90 transition-colors"
                 style={{
                   height: `${heightPct}%`,
-                  opacity: clamped < 0.08 ? 0.25 : 0.45 + clamped * 0.55,
+                  opacity: clamped < 0.08 ? 0.22 : 0.48 + clamped * 0.52,
                 }}
               />
             );

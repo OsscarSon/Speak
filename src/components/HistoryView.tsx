@@ -70,9 +70,14 @@ const MiniLineChart: React.FC<MiniLineChartProps> = ({
   const pathD = points
     .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`)
     .join(' ');
+  const areaD =
+    points.length > 1
+      ? `${pathD} L ${points[points.length - 1].x.toFixed(1)} ${(height - padY).toFixed(1)} L ${points[0].x.toFixed(1)} ${(height - padY).toFixed(1)} Z`
+      : '';
+  const gradId = `chart-grad-${strokeColor.replace('#', '')}`;
 
   return (
-    <div className="rounded-xl border border-border-sub bg-bg-card p-3.5">
+    <div className="studio-card rounded-2xl p-4">
       <div className="mb-2 flex items-baseline justify-between">
         <span className="text-xs font-medium text-text-muted">{title}</span>
         <span className="tabular-nums text-sm font-semibold text-text-main">
@@ -85,12 +90,26 @@ const MiniLineChart: React.FC<MiniLineChartProps> = ({
         </div>
       ) : (
         <svg viewBox={`0 0 ${width} ${height}`} className="h-[92px] w-full overflow-visible">
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={strokeColor} stopOpacity="0.28" />
+              <stop offset="100%" stopColor={strokeColor} stopOpacity="0.0" />
+            </linearGradient>
+          </defs>
           <line
             x1={padX}
             y1={padY}
             x2={width - padX}
             y2={padY}
-            stroke="#232A35"
+            stroke="rgba(255,255,255,0.06)"
+            strokeDasharray="3 3"
+          />
+          <line
+            x1={padX}
+            y1={(padY + height - padY) / 2}
+            x2={width - padX}
+            y2={(padY + height - padY) / 2}
+            stroke="rgba(255,255,255,0.04)"
             strokeDasharray="3 3"
           />
           <line
@@ -98,16 +117,25 @@ const MiniLineChart: React.FC<MiniLineChartProps> = ({
             y1={height - padY}
             x2={width - padX}
             y2={height - padY}
-            stroke="#232A35"
+            stroke="rgba(255,255,255,0.08)"
           />
           <text x={padX} y={padY - 4} fill="#8B96A8" fontSize="9">
             {maxVal.toFixed(1)}
           </text>
+          {areaD && <path d={areaD} fill={`url(#${gradId})`} />}
           {points.length > 1 && (
             <path d={pathD} fill="none" stroke={strokeColor} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
           )}
           {points.map((pt, idx) => (
-            <circle key={idx} cx={pt.x} cy={pt.y} r="3" fill={strokeColor} />
+            <circle
+              key={idx}
+              cx={pt.x}
+              cy={pt.y}
+              r={idx === points.length - 1 ? '4' : '2.8'}
+              fill={strokeColor}
+              stroke="#0B0D10"
+              strokeWidth="1.2"
+            />
           ))}
         </svg>
       )}
@@ -411,14 +439,16 @@ export const HistoryView: React.FC = () => {
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 pb-24 pt-6">
+    <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 pb-28 pt-6">
       <header className="flex items-baseline justify-between">
-        <h1 className="text-xl font-bold text-text-main">历史记录</h1>
-        <span className="text-xs text-text-muted">最近 {recent30.length} 条</span>
+        <h1 className="text-xl font-bold tracking-tight text-text-main">历史记录</h1>
+        <span className="rounded-full border border-white/[0.07] bg-white/[0.03] px-2.5 py-0.5 text-[11px] text-text-muted">
+          最近 {recent30.length} 条
+        </span>
       </header>
 
       {/* Weak review queue strip */}
-      <div className="overflow-hidden rounded-xl border border-border-sub bg-bg-card">
+      <div className="studio-card overflow-hidden rounded-2xl">
         <button
           type="button"
           onClick={() => setWeakOpen((v) => !v)}
@@ -480,7 +510,7 @@ export const HistoryView: React.FC = () => {
 
       {/* Session List */}
       {recent30.length === 0 ? (
-        <div className="rounded-xl border border-border-sub bg-bg-card px-6 py-12 text-center text-sm text-text-muted">
+        <div className="studio-card rounded-2xl px-6 py-12 text-center text-sm text-text-muted">
           还没有训练记录，先回「开练」跑完一轮闭环。
         </div>
       ) : (
@@ -493,7 +523,9 @@ export const HistoryView: React.FC = () => {
             return (
               <div
                 key={session.id}
-                className="overflow-hidden rounded-xl border border-border-sub bg-bg-card"
+                className={`overflow-hidden rounded-2xl transition ${
+                  expanded ? 'studio-card-active' : 'studio-card hover:border-white/15'
+                }`}
               >
                 <div
                   role="button"

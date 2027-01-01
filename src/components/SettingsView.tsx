@@ -295,13 +295,13 @@ export const SettingsView: React.FC = () => {
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 pb-24 pt-6">
+    <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 pb-28 pt-6">
       <header>
-        <h1 className="text-xl font-bold text-text-main">题库与设置</h1>
+        <h1 className="text-xl font-bold tracking-tight text-text-main">题库与设置</h1>
       </header>
 
       {/* Mic Noise Floor Calibration */}
-      <section className="space-y-4 rounded-xl border border-border-sub bg-bg-card p-4">
+      <section className="studio-card space-y-4 rounded-2xl p-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-text-main">
             <Mic className="h-4 w-4 text-accent" />
@@ -311,13 +311,13 @@ export const SettingsView: React.FC = () => {
             type="button"
             disabled={calibrating}
             onClick={() => void handleCalibrate()}
-            className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white transition hover:brightness-110 disabled:opacity-60"
+            className="studio-btn-primary rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60"
           >
             {calibrating ? '请保持安静 1.5s…' : '1.5s 采样校准'}
           </button>
         </div>
 
-        <div className="grid grid-cols-3 gap-2 rounded-lg border border-border-sub bg-bg-main p-3 text-center">
+        <div className="grid grid-cols-3 gap-2 rounded-xl border border-white/[0.05] bg-[#090B0F]/80 p-3 text-center">
           <div>
             <div className="text-[11px] text-text-muted">底噪 RMS</div>
             <div className="tabular-nums mt-0.5 text-sm font-semibold text-text-main">
@@ -367,7 +367,7 @@ export const SettingsView: React.FC = () => {
       </section>
 
       {/* Audio Storage Cleanup & Progress Reset */}
-      <section className="space-y-4 rounded-xl border border-border-sub bg-bg-card p-4">
+      <section className="studio-card space-y-4 rounded-2xl p-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-text-main">
             <HardDrive className="h-4 w-4 text-accent" />
@@ -444,7 +444,7 @@ export const SettingsView: React.FC = () => {
       </section>
 
       {/* Template Pool Stats & Custom Prompt Management */}
-      <section className="space-y-4 rounded-xl border border-border-sub bg-bg-card p-4">
+      <section className="studio-card space-y-4 rounded-2xl p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-sm font-semibold text-text-main">
             动态题库池（自定义 {customTopics.length}）
@@ -692,7 +692,7 @@ export const SettingsView: React.FC = () => {
       </section>
 
       {/* AI Coach Settings (Gemini Audio Auto Diagnosis) */}
-      <section className="overflow-hidden rounded-xl border border-border-sub bg-bg-card">
+      <section className="studio-card overflow-hidden rounded-2xl">
         <button
           type="button"
           onClick={() => setAiOpen((v) => !v)}
@@ -755,17 +755,29 @@ export const SettingsView: React.FC = () => {
               />
             </div>
 
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-sub bg-bg-main p-3 text-xs leading-relaxed text-text-muted">
-              <input
-                type="checkbox"
-                checked={settings.privacyAccepted}
-                onChange={(ev) => updateSettings({ privacyAccepted: ev.target.checked })}
-                className="mt-0.5 h-4 w-4 shrink-0 accent-[#3B82F6]"
-              />
+            <div className="flex items-start justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#090B0F]/80 p-3 text-xs leading-relaxed text-text-muted">
               <span>
                 我已了解：开启 AI 诊断后，录音将从浏览器直传 Gemini API（请求已设置 store: false 不在服务端留存会话）；若使用免费层 API Key，按服务商条款提交的音频可能被用于改进产品。
               </span>
-            </label>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.privacyAccepted}
+                aria-label="同意隐私说明"
+                onClick={() => updateSettings({ privacyAccepted: !settings.privacyAccepted })}
+                className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors duration-200 ${
+                  settings.privacyAccepted
+                    ? 'border-accent/80 bg-accent shadow-[0_0_12px_rgba(59,130,246,0.45)]'
+                    : 'border-white/10 bg-[#0B0D10]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform duration-200 ${
+                    settings.privacyAccepted ? 'translate-x-[18px]' : 'translate-x-[2px] opacity-65'
+                  }`}
+                />
+              </button>
+            </div>
           </div>
         )}
       </section>

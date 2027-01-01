@@ -104,27 +104,27 @@ export const DeltaCard: React.FC<DeltaCardProps> = ({
   const rows = buildMetricRows(baseline, retry);
 
   return (
-    <div className="overflow-hidden rounded-xl border border-border-sub bg-bg-card">
-      <div className="grid grid-cols-[1.4fr_0.8fr_0.8fr_0.85fr] border-b border-border-sub bg-bg-main/60 px-4 py-2.5 text-[11px] font-medium text-text-muted">
+    <div className="studio-card overflow-hidden rounded-2xl">
+      <div className="grid grid-cols-[1.4fr_0.8fr_0.8fr_0.85fr] border-b border-white/[0.06] bg-white/[0.025] px-4 py-2.5 text-[11px] font-medium text-text-muted">
         <span>核心指标</span>
         <span className="text-right">{baselineLabel}</span>
-        <span className="text-right text-text-main">{retryLabel}</span>
+        <span className="text-right text-accent">{retryLabel}</span>
         <span className="text-right">变化</span>
       </div>
 
-      <div className="divide-y divide-border-sub">
+      <div className="divide-y divide-white/[0.05]">
         {rows.map((row) => {
           const badgeCls =
             row.direction === 'good'
-              ? 'text-good bg-good/10 border-good/30'
+              ? 'text-good bg-good/12 border-good/30'
               : row.direction === 'bad'
-                ? 'text-bad bg-bad/10 border-bad/30'
-                : 'text-text-muted bg-bg-main border-border-sub';
+                ? 'text-bad bg-bad/12 border-bad/30'
+                : 'text-text-muted bg-white/[0.03] border-white/[0.08]';
 
           return (
             <div
               key={row.label}
-              className="grid grid-cols-[1.4fr_0.8fr_0.8fr_0.85fr] items-center gap-2 px-4 py-3.5"
+              className="grid grid-cols-[1.4fr_0.8fr_0.8fr_0.85fr] items-center gap-2 px-4 py-3.5 transition hover:bg-white/[0.02]"
             >
               <div>
                 <div className="text-sm font-medium text-text-main">{row.label}</div>
@@ -141,7 +141,7 @@ export const DeltaCard: React.FC<DeltaCardProps> = ({
               </div>
               <div className="flex justify-end">
                 <span
-                  className={`tabular-nums inline-flex items-center gap-0.5 rounded-md border px-2 py-0.5 text-xs font-medium ${badgeCls}`}
+                  className={`tabular-nums inline-flex items-center gap-0.5 rounded-full border px-2 py-0.5 text-xs font-medium ${badgeCls}`}
                 >
                   {row.direction === 'good' && <ArrowDown className="h-3 w-3" />}
                   {row.direction === 'bad' && <ArrowUp className="h-3 w-3" />}
