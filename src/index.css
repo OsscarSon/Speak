@@ -80,21 +80,55 @@
   inset: 0;
   z-index: 0;
   pointer-events: none;
+  overflow: hidden;
   background:
-    radial-gradient(65% 42% at 50% -8%, rgba(59, 130, 246, 0.14) 0%, rgba(59, 130, 246, 0.04) 45%, transparent 72%),
-    radial-gradient(45% 36% at 88% 88%, rgba(59, 130, 246, 0.06) 0%, transparent 70%),
-    radial-gradient(40% 34% at 12% 72%, rgba(148, 163, 184, 0.04) 0%, transparent 70%),
+    radial-gradient(62% 44% at 50% -6%, rgba(59, 130, 246, 0.22) 0%, rgba(59, 130, 246, 0.06) 46%, transparent 74%),
+    radial-gradient(42% 38% at 10% 34%, rgba(56, 189, 248, 0.14) 0%, transparent 68%),
+    radial-gradient(46% 42% at 88% 58%, rgba(99, 102, 241, 0.16) 0%, transparent 70%),
+    radial-gradient(34% 28% at 84% 85%, rgba(245, 158, 11, 0.06) 0%, transparent 72%),
     #0B0D10;
+}
+
+.studio-backdrop::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(148, 163, 184, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(148, 163, 184, 0.045) 1px, transparent 1px);
+  background-size: 112px 112px;
+  -webkit-mask-image: radial-gradient(ellipse 92% 82% at 50% 42%, black 20%, transparent 86%);
+  mask-image: radial-gradient(ellipse 92% 82% at 50% 42%, black 20%, transparent 86%);
 }
 
 .studio-backdrop::after {
   content: "";
   position: absolute;
   inset: 0;
-  background-image: radial-gradient(rgba(148, 163, 184, 0.11) 1px, transparent 1px);
-  background-size: 24px 24px;
-  -webkit-mask-image: radial-gradient(ellipse 85% 65% at 50% 18%, black 15%, transparent 80%);
-  mask-image: radial-gradient(ellipse 85% 65% at 50% 18%, black 15%, transparent 80%);
+  background-image: radial-gradient(rgba(148, 163, 184, 0.13) 1px, transparent 1px);
+  background-size: 28px 28px;
+  -webkit-mask-image: radial-gradient(ellipse 88% 72% at 50% 28%, black 18%, transparent 82%);
+  mask-image: radial-gradient(ellipse 88% 72% at 50% 28%, black 18%, transparent 82%);
+}
+
+@keyframes wave-float {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scaleY(1);
+  }
+  50% {
+    transform: translate3d(-1.5%, -8px, 0) scaleY(1.04);
+  }
+}
+
+.studio-wave-drift {
+  animation: wave-float 18s ease-in-out infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .studio-wave-drift {
+    animation: none;
+  }
 }
 
 /* Restrained backdrop inside DrillRoom so silence border stays dominant */
@@ -106,25 +140,29 @@
   background: radial-gradient(50% 38% at 50% 24%, rgba(59, 130, 246, 0.08) 0%, transparent 70%);
 }
 
-/* Elevated studio hardware card */
+/* Elevated studio hardware card (frosted glass so ambient waves softly diffuse behind) */
 .studio-card {
-  background: linear-gradient(180deg, rgba(22, 27, 36, 0.90) 0%, rgba(17, 21, 28, 0.95) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: linear-gradient(180deg, rgba(22, 27, 37, 0.78) 0%, rgba(15, 19, 27, 0.84) 100%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
     0 10px 28px -12px rgba(0, 0, 0, 0.65);
 }
 
 /* Illuminated active card */
 .studio-card-active {
   background:
-    radial-gradient(90% 120% at 15% 0%, rgba(59, 130, 246, 0.15) 0%, transparent 65%),
-    linear-gradient(180deg, rgba(23, 30, 44, 0.95) 0%, rgba(17, 22, 31, 0.98) 100%);
-  border: 1px solid rgba(59, 130, 246, 0.55);
+    radial-gradient(90% 120% at 15% 0%, rgba(59, 130, 246, 0.19) 0%, transparent 65%),
+    linear-gradient(180deg, rgba(22, 30, 46, 0.84) 0%, rgba(16, 22, 33, 0.90) 100%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(59, 130, 246, 0.58);
   box-shadow:
-    inset 0 1px 0 rgba(147, 197, 253, 0.18),
-    0 0 0 1px rgba(59, 130, 246, 0.15),
-    0 12px 32px -12px rgba(59, 130, 246, 0.28);
+    inset 0 1px 0 rgba(147, 197, 253, 0.2),
+    0 0 0 1px rgba(59, 130, 246, 0.16),
+    0 12px 32px -12px rgba(59, 130, 246, 0.34);
 }
 
 /* Primary illuminated console button */
