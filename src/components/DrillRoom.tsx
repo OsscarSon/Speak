@@ -1,0 +1,1751 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Mic,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from 'lucide-react';
+import signpostsRaw from '../data/signposts.json';
+import {
+  AudioRecorderController,
+  calibrateNoiseFloor,
+  computeFillerPerMin,
+  requestMediaStream,
+} from '../lib/audioEngine';
+import { saveAudioBlob } from '../lib/db';
+import { BUILTIN_PROMPTS, useDrillStore } from '../store/useDrillStore';
+import type {
+  AttemptMetrics,
+  AttemptRecord,
+  DrillSession,
+  DrillStage,
+  LangCode,
+  PptSlideCard,
+  PromptItem,
+  SignpostData,
+} from '../types';
+import { DeltaCard } from './DeltaCard';
+import { TimelineHeatmap } from './TimelineHeatmap';
+
+const SIGNPOSTS = signpostsRaw as SignpostData;
+
+const ZH_FILLERS = ['呃', '啊', '就是', '然后', '那个', '对吧'];
+const EN_FILLERS = ['uh', 'um', 'like', 'actually', 'basically', 'very', 'good', 'I think'];
+
+const GOAL_CHIPS = [
+  '开场 1 秒直接抛结论',
+  '把『然后/呃』换成停 1 秒',
+  '举一个具体画面例子',
+];
+
+const PREP_LIGHTS = [
+  { labelZh: '观点', labelEn: 'Point', start: 0, end: 0.18 },
+  { labelZh: '原因', labelEn: 'Reason', start: 0.18, end: 0.5 },
+  { labelZh: '例子', labelEn: 'Example', start: 0.5, end: 0.82 },
+  { labelZh: '总结', labelEn: 'Summary', start: 0.82, end: 1.01 },
+];
+
+const SPEAKING_STAGES: DrillStage[] = ['SPEAK_1', 'SPEAK_EN', 'SHOCK_QA', 'RETRY_2'];
+
+function countWordsEn(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\s+/).length;
+}
+
+function isWithinLimit(text: string, lang: LangCode, maxZhChars: number, maxEnWords: number): boolean {
+  if (lang === 'zh') return text.length <= maxZhChars;
+  return countWordsEn(text) <= maxEnWords;
+}
+
+function pickRandomPrompt(pool: PromptItem[], excludeId?: string): PromptItem {
+  const list = pool.length > 0 ? pool : BUILTIN_PROMPTS;
+  if (list.length === 1) return list[0];
+  const filtered = excludeId ? list.filter((p) => p.id !== excludeId) : list;
+  const target = filtered.length > 0 ? filtered : list;
+  return target[Math.floor(Math.random() * target.length)];
+}
+
+function pickFollowUp(prompt: PromptItem, lang: LangCode): string {
+  const primary = lang === 'en' ? prompt.followUpsEn : prompt.followUpsZh;
+  const fallback = lang === 'en' ? prompt.followUpsZh : prompt.followUpsEn;
+  const list = primary.length > 0 ? primary : fallback;
+  if (list.length === 0) {
+    return lang === 'en'
+      ? 'Sum up your core argument in one clear sentence and name one risk.'
+      : '用一句话总结核心观点，并指出它最容易被反驳的一个点。';
+  }
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+function makeDefaultSlides(defaultDurationSec: number): PptSlideCard[] {
+  const perSlide = Math.max(15, Math.round(defaultDurationSec / 2));
+  return [
+    {
+      id: `slide-${Date.now()}-1`,
+      title: '背景与核心结论',
+      durationSec: perSlide,
+      conclusion: '',
+      keywords: ['', '', ''],
+    },
+    {
+      id: `slide-${Date.now()}-2`,
+      title: '关键证据与下一步',
+      durationSec: perSlide,
+      conclusion: '',
+      keywords: ['', '', ''],
+    },
+  ];
+}
+
+interface CapturedAttempt {
+  record: AttemptRecord;
+  blob: Blob;
+  blobId: string;
+}
+
+function buildOfflineCoachPrompt(
+  promptTitle: string,
+  lang: LangCode,
+  metrics: AttemptMetrics,
+  conclusion: string,
+  keywords: string[],
+  goalNote: string,
+): string {
+  const lines = [
+    '你是一名严格的口语表达教练。请根据下面这次高压口语训练的硬指标帮我诊断并给出可执行改写建议（先给 1 个最重要的问题，再给 2 条改写示范和 1 条突袭追问）：',
+    `- 题目：${promptTitle}`,
+    `- 语种：${lang === 'zh' ? '中文' : 'English'}`,
+    `- 骨架结论：${conclusion || '（未填）'}`,
+    `- 关键词：${keywords.filter(Boolean).join(' / ') || '（未填）'}`,
+    `- 时长：${metrics.durationSec.toFixed(1)}s`,
+    `- 开题反应延迟 (TTFT)：${metrics.ttftSec.toFixed(1)}s`,
+    `- 有效说话占比：${Math.round(metrics.speakingRatio * 100)}%（理想区间 75%–88%）`,
+    `- ≥2s 冷场次数：${metrics.longPauseCount} 次`,
+    `- 手动标记水词：${metrics.fillerCount} 次（${metrics.fillerPerMin.toFixed(1)} 次/分钟）`,
+    goalNote ? `- 我拟定的改进目标：${goalNote}` : '',
+    '',
+    '请直接指出我最应该改掉的表达习惯，并给我一段 60 秒示范开场。',
+  ];
+  return lines.filter((l) => l !== '').join('\n');
+}
+
+export const DrillRoom: React.FC = () => {
+  const {
+    selectedMode,
+    selectedLang,
+    selectedCategory,
+    settings,
+    customPrompts,
+    hasCalibrated,
+    mediaStream,
+    audioContext,
+    cameraFallbackNotice,
+    clearCameraFallbackNotice,
+    setLiveMedia,
+    releaseMedia,
+    updateSettings,
+    setCalibrated,
+    addSession,
+    updateAttemptFillers,
+    setActiveView,
+  } = useDrillStore();
+
+  const promptPool = useMemo(() => {
+    const all = [...BUILTIN_PROMPTS, ...customPrompts];
+    if (selectedCategory === 'all') return all;
+    if (selectedCategory === 'custom') return customPrompts;
+    return all.filter((p) => p.category === selectedCategory);
+  }, [selectedCategory, customPrompts]);
+
+  const initialStage: DrillStage = hasCalibrated ? 'PREP' : 'CALIBRATE';
+  const [stage, setStage] = useState<DrillStage>(initialStage);
+  const [prompt, setPrompt] = useState<PromptItem>(() => pickRandomPrompt(promptPool));
+
+  // Prep skeleton state (impromptu / bilingual)
+  const [conclusion, setConclusion] = useState('');
+  const [keywords, setKeywords] = useState<[string, string, string]>(['', '', '']);
+  const [skeletonWarn, setSkeletonWarn] = useState<string | null>(null);
+
+  // PPT roadmap state
+  const [slides, setSlides] = useState<PptSlideCard[]>(() =>
+    makeDefaultSlides(settings.defaultDurationSec),
+  );
+  const [pasteWarn, setPasteWarn] = useState<string | null>(null);
+  const [slideIdx, setSlideIdx] = useState(0);
+  const [slideRemainSec, setSlideRemainSec] = useState(30);
+  const [transitionOpen, setTransitionOpen] = useState(false);
+
+  // Bilingual bridge state
+  const [enAnchors, setEnAnchors] = useState<[string, string, string]>(['', '', '']);
+  const [bridgeSignpostsOpen, setBridgeSignpostsOpen] = useState(false);
+
+  // Shock QA state
+  const [followUpText, setFollowUpText] = useState('');
+  const [qaPhase, setQaPhase] = useState<'countdown' | 'recording'>('countdown');
+  const [qaIceSec, setQaIceSec] = useState(3);
+
+  // Timers & live audio metrics
+  const [remainSec, setRemainSec] = useState<number>(settings.prepSeconds);
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
+  const [liveRms, setLiveRms] = useState<number>(0);
+  const [silenceSec, setSilenceSec] = useState<number>(0);
+  const [recordingError, setRecordingError] = useState<string | null>(null);
+
+  // Captured attempts in current round
+  const [captured, setCaptured] = useState<Partial<Record<'try1' | 'bridge_en' | 'qa' | 'try2', CapturedAttempt>>>({});
+  const sessionIdRef = useRef<string>(`sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  const savedToStoreRef = useRef(false);
+
+  // Review & Retry state
+  const [reviewTab, setReviewTab] = useState<'try1' | 'bridge_en' | 'qa'>('try1');
+  const [goalNote, setGoalNote] = useState('');
+  const [retryLang, setRetryLang] = useState<LangCode>(
+    selectedMode === 'bilingual_switch' ? 'en' : selectedLang,
+  );
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [deltaCompareBase, setDeltaCompareBase] = useState<'bridge_en' | 'try1'>(
+    selectedMode === 'bilingual_switch' ? 'bridge_en' : 'try1',
+  );
+
+  // Modals: Exit confirm & Interruption re-auth
+  const [exitModalOpen, setExitModalOpen] = useState(false);
+  const [interruptReason, setInterruptReason] = useState<string | null>(null);
+  const [reauthorizing, setReauthorizing] = useState(false);
+
+  // Refs for recorder / video / stage synchronization
+  const recorderRef = useRef<AudioRecorderController | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const finishingRef = useRef(false);
+  const stageRef = useRef<DrillStage>(stage);
+  stageRef.current = stage;
+
+  const isBilingual = selectedMode === 'bilingual_switch';
+  const isPpt = selectedMode === 'ppt_roadmap';
+  const activeSpeakLang: LangCode = useMemo(() => {
+    if (stage === 'SPEAK_EN') return 'en';
+    if (stage === 'RETRY_2') return retryLang;
+    if (stage === 'SHOCK_QA') return isBilingual ? 'en' : selectedLang;
+    return isBilingual ? 'zh' : selectedLang;
+  }, [stage, retryLang, isBilingual, selectedLang]);
+
+  const currentTotalDurationSec = useMemo(() => {
+    if (stage === 'SHOCK_QA') return 30;
+    if (isPpt && (stage === 'SPEAK_1' || stage === 'RETRY_2')) {
+      return Math.max(15, slides.reduce((sum, s) => sum + Math.max(5, s.durationSec), 0));
+    }
+    return settings.defaultDurationSec;
+  }, [stage, isPpt, slides, settings.defaultDurationSec]);
+
+  const hasVideoTrack = Boolean(mediaStream && mediaStream.getVideoTracks().length > 0);
+
+  // Attach camera stream to PiP <video>
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (mediaStream && hasVideoTrack) {
+      el.srcObject = mediaStream;
+      void el.play().catch(() => {});
+    } else {
+      el.srcObject = null;
+    }
+  }, [mediaStream, hasVideoTrack, stage]);
+
+  // Cleanup recorder & release media ONLY on full unmount
+  useEffect(() => {
+    return () => {
+      recorderRef.current?.abort();
+      recorderRef.current = null;
+      releaseMedia();
+    };
+  }, [releaseMedia]);
+
+  // Listen to visibilitychange during speaking stages to guard against OS background interruption
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.hidden && SPEAKING_STAGES.includes(stageRef.current) && recorderRef.current) {
+        recorderRef.current.abort();
+        recorderRef.current = null;
+        setInterruptReason('检测到页面切入后台，本段录音已中断。请重新授权麦克风后继续本阶段。');
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
+  // Silence pressure border styling (only active during speaking stages)
+  const silenceBorderClass = useMemo(() => {
+    if (!SPEAKING_STAGES.includes(stage)) return 'border-border-sub';
+    if (stage === 'SHOCK_QA' && qaPhase === 'countdown') return 'border-border-sub';
+    if (silenceSec >= 4.0) return 'silence-red';
+    if (silenceSec >= 2.5) return 'silence-amber';
+    return 'border-border-sub';
+  }, [stage, qaPhase, silenceSec]);
+
+  // Start ambient calibration when entering CALIBRATE
+  useEffect(() => {
+    if (stage !== 'CALIBRATE') return;
+    if (!mediaStream || !audioContext) {
+      setInterruptReason('未检测到可用麦克风，请重新授权。');
+      return;
+    }
+    let cancelled = false;
+    void calibrateNoiseFloor(mediaStream, audioContext, 1500)
+      .then((floor) => {
+        if (cancelled) return;
+        updateSettings({ noiseFloor: floor });
+        setCalibrated(true);
+        setRemainSec(settings.prepSeconds);
+        setStage('PREP');
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setCalibrated(true);
+        setRemainSec(settings.prepSeconds);
+        setStage('PREP');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [stage, mediaStream, audioContext, updateSettings, setCalibrated, settings.prepSeconds]);
+
+  // PREP countdown (non-PPT only)
+  useEffect(() => {
+    if (stage !== 'PREP' || isPpt || interruptReason) return;
+    setRemainSec(settings.prepSeconds);
+    const timer = window.setInterval(() => {
+      setRemainSec((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(timer);
+          setStage('SPEAK_1');
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [stage, isPpt, settings.prepSeconds, interruptReason]);
+
+  // BRIDGE fixed 10s countdown (bilingual_switch)
+  useEffect(() => {
+    if (stage !== 'BRIDGE' || interruptReason) return;
+    setRemainSec(10);
+    const timer = window.setInterval(() => {
+      setRemainSec((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(timer);
+          setStage('SPEAK_EN');
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [stage, interruptReason]);
+
+  // Finish recording for a given speaking phase and move to next stage
+  const finishSpeakingPhase = useCallback(
+    async (
+      phase: 'try1' | 'bridge_en' | 'qa' | 'try2',
+      lang: LangCode,
+      nextStage: DrillStage,
+      kws: string[],
+      conc: string,
+    ) => {
+      if (finishingRef.current) return;
+      finishingRef.current = true;
+      const ctrl = recorderRef.current;
+      recorderRef.current = null;
+      if (!ctrl) {
+        finishingRef.current = false;
+        setStage(nextStage);
+        return;
+      }
+      try {
+        const res = await ctrl.stop();
+        const blobId = `audio-${sessionIdRef.current}-${phase}-${Date.now()}`;
+        const record: AttemptRecord = {
+          id: `att-${phase}-${Date.now()}`,
+          lang,
+          phase,
+          audioBlobId: blobId,
+          keywords: kws.map((s) => s.trim()).filter(Boolean),
+          conclusionLine: conc.trim() || undefined,
+          metrics: res.metrics,
+          createdAt: Date.now(),
+        };
+        setCaptured((prev) => ({
+          ...prev,
+          [phase]: { record, blob: res.blob, blobId },
+        }));
+        if (nextStage === 'REVIEW') {
+          setReviewTab(phase === 'qa' && isBilingual ? 'bridge_en' : 'try1');
+        }
+        setStage(nextStage);
+      } catch {
+        setRecordingError('结束录音失败，请重试。');
+      } finally {
+        finishingRef.current = false;
+      }
+    },
+    [isBilingual],
+  );
+
+  // Start recording for SPEAK_1 / SPEAK_EN / RETRY_2
+  useEffect(() => {
+    if (stage !== 'SPEAK_1' && stage !== 'SPEAK_EN' && stage !== 'RETRY_2') return;
+    if (interruptReason) return;
+    if (!mediaStream || !audioContext) {
+      setInterruptReason('麦克风连接不可用，请重新授权。');
+      return;
+    }
+
+    const phase: 'try1' | 'bridge_en' | 'try2' =
+      stage === 'SPEAK_1' ? 'try1' : stage === 'SPEAK_EN' ? 'bridge_en' : 'try2';
+    const nextStage: DrillStage =
+      stage === 'SPEAK_1'
+        ? isBilingual
+          ? 'BRIDGE'
+          : 'SHOCK_QA'
+        : stage === 'SPEAK_EN'
+          ? 'SHOCK_QA'
+          : 'DELTA';
+    const lang: LangCode =
+      stage === 'SPEAK_EN' ? 'en' : stage === 'RETRY_2' ? retryLang : isBilingual ? 'zh' : selectedLang;
+
+    const kwsForAttempt =
+      stage === 'SPEAK_EN' || (stage === 'RETRY_2' && isBilingual && retryLang === 'en')
+        ? enAnchors.some((s) => s.trim())
+          ? [...enAnchors]
+          : [...keywords]
+        : isPpt
+          ? [...(slides[0]?.keywords ?? ['', '', ''])]
+          : [...keywords];
+    const concForAttempt = isPpt ? slides[0]?.conclusion ?? '' : conclusion;
+
+    const totalSec = currentTotalDurationSec;
+    setElapsedSec(0);
+    setRemainSec(totalSec);
+    setLiveRms(0);
+    setSilenceSec(0);
+    setRecordingError(null);
+    if (isPpt) {
+      setSlideIdx(0);
+      setSlideRemainSec(Math.max(5, slides[0]?.durationSec ?? 30));
+    }
+
+    let cancelled = false;
+    const ctrl = new AudioRecorderController({
+      stream: mediaStream,
+      audioContext,
+      noiseFloor: settings.noiseFloor,
+      sensitivityMultiplier: settings.sensitivityMultiplier,
+      onSample: (sample) => {
+        if (cancelled) return;
+        setElapsedSec(sample.elapsedSec);
+        setLiveRms(sample.normalizedRms);
+        setSilenceSec(sample.continuousSilenceSec);
+      },
+      onInterrupted: (reason) => {
+        if (cancelled) return;
+        recorderRef.current = null;
+        setInterruptReason(reason);
+      },
+    });
+    recorderRef.current = ctrl;
+
+    void ctrl.start().catch((err: unknown) => {
+      if (cancelled) return;
+      recorderRef.current = null;
+      setInterruptReason(
+        err instanceof Error ? err.message : '无法启动录音，请重新授权麦克风。',
+      );
+    });
+
+    const timer = window.setInterval(() => {
+      if (cancelled) return;
+      setRemainSec((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(timer);
+          void finishSpeakingPhase(phase, lang, nextStage, kwsForAttempt, concForAttempt);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      if (recorderRef.current === ctrl) {
+        ctrl.abort();
+        recorderRef.current = null;
+      }
+    };
+  }, [
+    stage,
+    interruptReason,
+    mediaStream,
+    audioContext,
+    isBilingual,
+    isPpt,
+    retryLang,
+    selectedLang,
+    settings.noiseFloor,
+    settings.sensitivityMultiplier,
+    currentTotalDurationSec,
+    finishSpeakingPhase,
+  ]);
+
+  // Per-slide countdown in PPT mode
+  useEffect(() => {
+    if (!isPpt || (stage !== 'SPEAK_1' && stage !== 'RETRY_2') || interruptReason) return;
+    const timer = window.setInterval(() => {
+      setSlideRemainSec((prev) => {
+        if (prev <= 1) {
+          setSlideIdx((curr) => {
+            if (curr < slides.length - 1) {
+              const next = curr + 1;
+              setSlideRemainSec(Math.max(5, slides[next]?.durationSec ?? 20));
+              return next;
+            }
+            return curr;
+          });
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isPpt, stage, slides, interruptReason]);
+
+  // SHOCK_QA: 3s ice-breaker countdown -> 30s auto recording
+  useEffect(() => {
+    if (stage !== 'SHOCK_QA' || interruptReason) return;
+    const qaLang: LangCode = isBilingual ? 'en' : selectedLang;
+    const q = pickFollowUp(prompt, qaLang);
+    setFollowUpText(q);
+    setQaPhase('countdown');
+    setQaIceSec(3);
+    setElapsedSec(0);
+    setSilenceSec(0);
+    setLiveRms(0);
+
+    const iceTimer = window.setInterval(() => {
+      setQaIceSec((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(iceTimer);
+          setQaPhase('recording');
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(iceTimer);
+  }, [stage, isBilingual, selectedLang, prompt, interruptReason]);
+
+  useEffect(() => {
+    if (stage !== 'SHOCK_QA' || qaPhase !== 'recording' || interruptReason) return;
+    if (!mediaStream || !audioContext) {
+      setInterruptReason('麦克风连接不可用，请重新授权。');
+      return;
+    }
+
+    const qaLang: LangCode = isBilingual ? 'en' : selectedLang;
+    setRemainSec(30);
+    setElapsedSec(0);
+    setSilenceSec(0);
+    setLiveRms(0);
+
+    let cancelled = false;
+    const ctrl = new AudioRecorderController({
+      stream: mediaStream,
+      audioContext,
+      noiseFloor: settings.noiseFloor,
+      sensitivityMultiplier: settings.sensitivityMultiplier,
+      onSample: (sample) => {
+        if (cancelled) return;
+        setElapsedSec(sample.elapsedSec);
+        setLiveRms(sample.normalizedRms);
+        setSilenceSec(sample.continuousSilenceSec);
+      },
+      onInterrupted: (reason) => {
+        if (cancelled) return;
+        recorderRef.current = null;
+        setInterruptReason(reason);
+      },
+    });
+    recorderRef.current = ctrl;
+
+    void ctrl.start().catch((err: unknown) => {
+      if (cancelled) return;
+      recorderRef.current = null;
+      setInterruptReason(
+        err instanceof Error ? err.message : '无法启动突袭追问录音，请重新授权。',
+      );
+    });
+
+    const timer = window.setInterval(() => {
+      if (cancelled) return;
+      setRemainSec((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(timer);
+          void finishSpeakingPhase('qa', qaLang, 'REVIEW', [], followUpText);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      if (recorderRef.current === ctrl) {
+        ctrl.abort();
+        recorderRef.current = null;
+      }
+    };
+  }, [
+    stage,
+    qaPhase,
+    interruptReason,
+    mediaStream,
+    audioContext,
+    isBilingual,
+    selectedLang,
+    settings.noiseFloor,
+    settings.sensitivityMultiplier,
+    finishSpeakingPhase,
+    followUpText,
+  ]);
+
+  // DELTA: persist Blobs to Dexie & DrillSession to localStorage + cleanup once
+  useEffect(() => {
+    if (stage !== 'DELTA' || savedToStoreRef.current) return;
+    savedToStoreRef.current = true;
+
+    const persist = async () => {
+      const order: ('try1' | 'bridge_en' | 'qa' | 'try2')[] = ['try1', 'bridge_en', 'qa', 'try2'];
+      const attempts: AttemptRecord[] = [];
+      for (const key of order) {
+        const item = captured[key];
+        if (!item) continue;
+        if (item.blob.size > 0) {
+          await saveAudioBlob(item.blobId, item.blob, item.record.createdAt);
+        }
+        attempts.push({
+          ...item.record,
+          audioBlobId: item.blob.size > 0 ? item.blobId : undefined,
+        });
+      }
+      const session: DrillSession = {
+        id: sessionIdRef.current,
+        mode: selectedMode,
+        promptId: prompt.id,
+        promptTitle:
+          isPpt && slides[0]?.title.trim()
+            ? `PPT: ${slides.map((s) => s.title.trim() || '未命名').join(' / ')}`
+            : isBilingual || selectedLang === 'zh'
+              ? prompt.titleZh
+              : prompt.titleEn,
+        goalNote: goalNote.trim(),
+        attempts,
+        createdAt: Date.now(),
+      };
+      await addSession(session);
+    };
+
+    void persist();
+  }, [stage, captured, selectedMode, prompt, isPpt, slides, isBilingual, selectedLang, goalNote, addSession]);
+
+  // Filler tagging helpers (live in REVIEW & DELTA)
+  const addFillerToPhase = (phase: 'try1' | 'bridge_en' | 'qa' | 'try2', ts: number) => {
+    setCaptured((prev) => {
+      const existing = prev[phase];
+      if (!existing) return prev;
+      const nextTimestamps = [...existing.record.metrics.fillerTimestamps, ts].sort((a, b) => a - b);
+      const nextCount = nextTimestamps.length;
+      const nextMetrics: AttemptMetrics = {
+        ...existing.record.metrics,
+        fillerTimestamps: nextTimestamps,
+        fillerCount: nextCount,
+        fillerPerMin: computeFillerPerMin(nextCount, existing.record.metrics.durationSec),
+      };
+      if (savedToStoreRef.current) {
+        updateAttemptFillers(sessionIdRef.current, existing.record.id, nextTimestamps);
+      }
+      return {
+        ...prev,
+        [phase]: { ...existing, record: { ...existing.record, metrics: nextMetrics } },
+      };
+    });
+  };
+
+  const undoFillerInPhase = (phase: 'try1' | 'bridge_en' | 'qa' | 'try2') => {
+    setCaptured((prev) => {
+      const existing = prev[phase];
+      if (!existing || existing.record.metrics.fillerTimestamps.length === 0) return prev;
+      const nextTimestamps = existing.record.metrics.fillerTimestamps.slice(0, -1);
+      const nextCount = nextTimestamps.length;
+      const nextMetrics: AttemptMetrics = {
+        ...existing.record.metrics,
+        fillerTimestamps: nextTimestamps,
+        fillerCount: nextCount,
+        fillerPerMin: computeFillerPerMin(nextCount, existing.record.metrics.durationSec),
+      };
+      if (savedToStoreRef.current) {
+        updateAttemptFillers(sessionIdRef.current, existing.record.id, nextTimestamps);
+      }
+      return {
+        ...prev,
+        [phase]: { ...existing, record: { ...existing.record, metrics: nextMetrics } },
+      };
+    });
+  };
+
+  // Re-authorize microphone inside click handler
+  const handleReauthorize = async () => {
+    setReauthorizing(true);
+    try {
+      const res = await requestMediaStream(settings.cameraEnabled);
+      if (!res.ok) {
+        setInterruptReason(res.message);
+        return;
+      }
+      setLiveMedia(res.stream, res.audioContext, res.cameraFallbackMessage ?? null);
+      setInterruptReason(null);
+    } finally {
+      setReauthorizing(false);
+    }
+  };
+
+  const handleConfirmExit = () => {
+    recorderRef.current?.abort();
+    recorderRef.current = null;
+    releaseMedia();
+    setExitModalOpen(false);
+    setActiveView('home');
+  };
+
+  const handleStartAnother = () => {
+    recorderRef.current?.abort();
+    recorderRef.current = null;
+    sessionIdRef.current = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    savedToStoreRef.current = false;
+    setCaptured({});
+    setConclusion('');
+    setKeywords(['', '', '']);
+    setEnAnchors(['', '', '']);
+    setGoalNote('');
+    setSkeletonWarn(null);
+    setPasteWarn(null);
+    setPrompt(pickRandomPrompt(promptPool, prompt.id));
+    setRemainSec(settings.prepSeconds);
+    setDeltaCompareBase(isBilingual ? 'bridge_en' : 'try1');
+    setRetryLang(isBilingual ? 'en' : selectedLang);
+    setStage('PREP');
+  };
+
+  // Skeleton validation handlers
+  const handleConclusionChange = (val: string) => {
+    const lang: LangCode = isBilingual ? 'zh' : selectedLang;
+    if (!isWithinLimit(val, lang, 18, 15)) {
+      setSkeletonWarn('删到只剩骨架（中文最多 18 字 / 英文最多 15 词）');
+      return;
+    }
+    setSkeletonWarn(null);
+    setConclusion(val);
+  };
+
+  const handleKeywordChange = (index: 0 | 1 | 2, val: string) => {
+    const lang: LangCode = isBilingual ? 'zh' : selectedLang;
+    if (!isWithinLimit(val, lang, 8, 3)) {
+      setSkeletonWarn('删到只剩骨架（每个关键词中文最多 8 字 / 英文最多 3 词）');
+      return;
+    }
+    setSkeletonWarn(null);
+    setKeywords((prev) => {
+      const next: [string, string, string] = [...prev];
+      next[index] = val;
+      return next;
+    });
+  };
+
+  const handleSlidePaste = (ev: React.ClipboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    const text = ev.clipboardData.getData('text');
+    const tooManyZh = text.length > 40;
+    const tooManyEn = countWordsEn(text) > 30;
+    if (tooManyZh || tooManyEn) {
+      ev.preventDefault();
+      setPasteWarn('已拦截超长粘贴（超过 40 字 / 30 词），请精简成要点骨架。');
+    } else {
+      setPasteWarn(null);
+    }
+  };
+
+  const handleNextSlide = () => {
+    if (slideIdx < slides.length - 1) {
+      const next = slideIdx + 1;
+      setSlideIdx(next);
+      setSlideRemainSec(Math.max(5, slides[next]?.durationSec ?? 20));
+    } else {
+      // Advance immediately to next stage when finishing last slide early
+      const phase = stage === 'RETRY_2' ? 'try2' : 'try1';
+      const nextStage: DrillStage = stage === 'RETRY_2' ? 'DELTA' : 'SHOCK_QA';
+      void finishSpeakingPhase(
+        phase,
+        stage === 'RETRY_2' ? retryLang : selectedLang,
+        nextStage,
+        [...(slides[0]?.keywords ?? ['', '', ''])],
+        slides[0]?.conclusion ?? '',
+      );
+    }
+  };
+
+  const handleCopyPrompt = async () => {
+    const att = captured[reviewTab] ?? captured.try1;
+    if (!att) return;
+    const text = buildOfflineCoachPrompt(
+      isBilingual || selectedLang === 'zh' ? prompt.titleZh : prompt.titleEn,
+      att.record.lang,
+      att.record.metrics,
+      att.record.conclusionLine ?? conclusion,
+      att.record.keywords,
+      goalNote,
+    );
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedPrompt(true);
+      window.setTimeout(() => setCopiedPrompt(false), 2000);
+    } catch {
+      window.prompt('复制以下诊断提示词：', text);
+    }
+  };
+
+  const shouldBlurCues =
+    settings.blurEnabled &&
+    (stage === 'SPEAK_1' || stage === 'SPEAK_EN' || stage === 'RETRY_2') &&
+    elapsedSec >= 10;
+
+  const progressRatio = Math.min(
+    1,
+    Math.max(0, elapsedSec / Math.max(1, currentTotalDurationSec)),
+  );
+
+  const currentSlide = isPpt ? slides[slideIdx] ?? slides[0] : null;
+  const activeTitle =
+    isPpt && currentSlide
+      ? currentSlide.title || `第 ${slideIdx + 1} 页`
+      : activeSpeakLang === 'en'
+        ? prompt.titleEn
+        : prompt.titleZh;
+  const activeConclusion = isPpt && currentSlide ? currentSlide.conclusion : conclusion;
+  const activeKeywords =
+    stage === 'SPEAK_EN' || (stage === 'RETRY_2' && isBilingual && retryLang === 'en')
+      ? enAnchors.some((k) => k.trim())
+        ? enAnchors
+        : keywords
+      : isPpt && currentSlide
+        ? currentSlide.keywords
+        : keywords;
+
+  return (
+    <div
+      className={`relative flex min-h-dvh w-full flex-col border-[4px] bg-bg-main transition-colors duration-500 ${silenceBorderClass}`}
+    >
+      {/* Minimal Top Bar: ONLY Exit button (no nav, no pause, no re-record) */}
+      <div className="flex items-center justify-between px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-2">
+        <div className="flex items-center gap-2 text-xs font-medium text-text-muted">
+          <span className="h-2 w-2 rounded-full bg-accent" />
+          <span>
+            {stage === 'CALIBRATE' && '底噪校准'}
+            {stage === 'PREP' && (isPpt ? 'PPT 骨架准备' : '骨架锁定')}
+            {stage === 'SPEAK_1' && (isBilingual ? 'SPEAK 1 · 中文' : 'SPEAK 1')}
+            {stage === 'BRIDGE' && '中 → 英 桥接'}
+            {stage === 'SPEAK_EN' && 'SPEAK · ENGLISH'}
+            {stage === 'SHOCK_QA' && '突袭追问'}
+            {stage === 'REVIEW' && '极速复盘'}
+            {stage === 'RETRY_2' && `同题重讲 Try 2 (${retryLang.toUpperCase()})`}
+            {stage === 'DELTA' && '对比与归档'}
+          </span>
+          {cameraFallbackNotice && (
+            <button
+              type="button"
+              onClick={clearCameraFallbackNotice}
+              className="rounded border border-warn-amber/40 bg-warn-amber/10 px-2 py-0.5 text-[11px] text-warn-amber"
+            >
+              {cameraFallbackNotice}
+            </button>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            if (SPEAKING_STAGES.includes(stage)) {
+              setExitModalOpen(true);
+            } else {
+              handleConfirmExit();
+            }
+          }}
+          className="inline-flex h-8 items-center gap-1 rounded-lg border border-border-sub bg-bg-card px-2.5 text-xs text-text-muted transition hover:text-text-main"
+        >
+          <X className="h-3.5 w-3.5" />
+          <span>退出本轮</span>
+        </button>
+      </div>
+
+      {/* Camera PiP preview (always mounted with playsInline muted autoPlay when enabled) */}
+      {hasVideoTrack && settings.cameraEnabled && (
+        <video
+          ref={videoRef}
+          playsInline
+          muted
+          autoPlay
+          className="pointer-events-none fixed right-4 top-14 z-30 h-20 w-28 -scale-x-100 rounded-lg border border-border-sub bg-black object-cover shadow-lg sm:h-24 sm:w-32"
+        />
+      )}
+
+      {/* Main Stage Content */}
+      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col px-4 pb-8 pt-2">
+        {/* 1. CALIBRATE */}
+        {stage === 'CALIBRATE' && (
+          <div className="flex flex-1 flex-col items-center justify-center gap-4 text-center">
+            <div className="flex h-16 w-16 items-center justify-center rounded-full border border-accent/40 bg-accent/10">
+              <Mic className="h-7 w-7 animate-pulse text-accent" />
+            </div>
+            <h2 className="text-xl font-semibold text-text-main">正在采样 1.5s 环境底噪</h2>
+            <p className="text-sm text-text-muted">请先保持安静，校准后自动进入准备阶段</p>
+          </div>
+        )}
+
+        {/* 2. PREP */}
+        {stage === 'PREP' && !isPpt && (
+          <div className="flex flex-1 flex-col justify-center gap-5">
+            <div className="flex items-center justify-between">
+              <div className="tabular-nums text-5xl font-bold text-accent">
+                {remainSec}
+                <span className="ml-1 text-xl font-medium text-text-muted">s</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setPrompt((prev) => pickRandomPrompt(promptPool, prev.id));
+                  setConclusion('');
+                  setKeywords(['', '', '']);
+                  setSkeletonWarn(null);
+                  setRemainSec(settings.prepSeconds);
+                }}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-border-sub bg-bg-card px-3 text-xs font-medium text-text-main transition hover:border-accent"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>换一题</span>
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-border-sub bg-bg-card p-5">
+              <h2 className="text-lg font-semibold leading-snug text-text-main sm:text-xl">
+                {isBilingual || selectedLang === 'zh' ? prompt.titleZh : prompt.titleEn}
+              </h2>
+              {isBilingual && (
+                <p className="mt-2 text-xs text-text-muted">{prompt.titleEn}</p>
+              )}
+            </div>
+
+            <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-text-muted">
+                  1 句核心结论（{isBilingual || selectedLang === 'zh' ? '最多 18 字' : '最多 15 词'}）
+                </label>
+                <input
+                  type="text"
+                  value={conclusion}
+                  onChange={(ev) => handleConclusionChange(ev.target.value)}
+                  placeholder={
+                    isBilingual || selectedLang === 'zh'
+                      ? '直接写下结论骨架…'
+                      : 'Write your one-line claim...'
+                  }
+                  className="h-11 w-full rounded-lg border border-border-sub bg-bg-main px-3.5 text-sm text-text-main outline-none focus:border-accent"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-text-muted">
+                  3 个关键词（{isBilingual || selectedLang === 'zh' ? '每词最多 8 字' : '每词最多 3 词'}）
+                </label>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  {([0, 1, 2] as const).map((i) => (
+                    <input
+                      key={i}
+                      type="text"
+                      value={keywords[i]}
+                      onChange={(ev) => handleKeywordChange(i, ev.target.value)}
+                      placeholder={`关键词 ${i + 1}`}
+                      className="h-10 rounded-lg border border-border-sub bg-bg-main px-3 text-sm text-text-main outline-none focus:border-accent"
+                    />
+                  ))}
+                </div>
+              </div>
+
+              {skeletonWarn && (
+                <div className="text-xs font-medium text-warn-red">{skeletonWarn}</div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setStage('SPEAK_1')}
+              className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-accent text-sm font-semibold text-white transition hover:brightness-110"
+            >
+              <span>跳过倒计时，立刻开讲</span>
+              <ArrowRight className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {/* 2B. PPT PREP */}
+        {stage === 'PREP' && isPpt && (
+          <div className="flex flex-1 flex-col gap-4 pb-6">
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-semibold text-text-main">
+                PPT 路标卡片（{slides.length} / 5 页）
+              </h2>
+              <button
+                type="button"
+                disabled={slides.length >= 5}
+                onClick={() =>
+                  setSlides((prev) => [
+                    ...prev,
+                    {
+                      id: `slide-${Date.now()}-${prev.length + 1}`,
+                      title: `第 ${prev.length + 1} 页`,
+                      durationSec: 25,
+                      conclusion: '',
+                      keywords: ['', '', ''],
+                    },
+                  ])
+                }
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-border-sub bg-bg-card px-2.5 text-xs text-text-main transition hover:border-accent disabled:opacity-40"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>新增一页</span>
+              </button>
+            </div>
+
+            {pasteWarn && (
+              <div className="rounded-lg border border-warn-red/50 bg-warn-red/10 px-3 py-2 text-xs text-warn-red">
+                {pasteWarn}
+              </div>
+            )}
+
+            <div className="space-y-3">
+              {slides.map((slide, idx) => (
+                <div
+                  key={slide.id}
+                  className="space-y-2.5 rounded-xl border border-border-sub bg-bg-card p-3.5"
+                >
+                  <div className="flex items-center gap-2">
+                    <span className="tabular-nums rounded bg-bg-main px-2 py-0.5 text-xs font-medium text-accent">
+                      P{idx + 1}
+                    </span>
+                    <input
+                      type="text"
+                      value={slide.title}
+                      onPaste={handleSlidePaste}
+                      onChange={(ev) =>
+                        setSlides((prev) =>
+                          prev.map((s) =>
+                            s.id === slide.id ? { ...s, title: ev.target.value } : s,
+                          ),
+                        )
+                      }
+                      placeholder="页面标题"
+                      className="h-9 flex-1 rounded-lg border border-border-sub bg-bg-main px-3 text-xs text-text-main outline-none focus:border-accent"
+                    />
+                    <input
+                      type="number"
+                      min={10}
+                      max={180}
+                      value={slide.durationSec}
+                      onChange={(ev) =>
+                        setSlides((prev) =>
+                          prev.map((s) =>
+                            s.id === slide.id
+                              ? { ...s, durationSec: Math.max(10, Number(ev.target.value) || 20) }
+                              : s,
+                          ),
+                        )
+                      }
+                      className="tabular-nums h-9 w-16 rounded-lg border border-border-sub bg-bg-main px-2 text-center text-xs text-text-main outline-none focus:border-accent"
+                    />
+                    <span className="text-[11px] text-text-muted">s</span>
+                    {slides.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSlides((prev) => prev.filter((s) => s.id !== slide.id))
+                        }
+                        className="rounded p-1.5 text-text-muted hover:bg-warn-red/15 hover:text-warn-red"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  <input
+                    type="text"
+                    value={slide.conclusion}
+                    onPaste={handleSlidePaste}
+                    onChange={(ev) =>
+                      setSlides((prev) =>
+                        prev.map((s) =>
+                          s.id === slide.id ? { ...s, conclusion: ev.target.value } : s,
+                        ),
+                      )
+                    }
+                    placeholder="本页 1 句核心结论"
+                    className="h-9 w-full rounded-lg border border-border-sub bg-bg-main px-3 text-xs text-text-main outline-none focus:border-accent"
+                  />
+
+                  <div className="grid grid-cols-3 gap-2">
+                    {([0, 1, 2] as const).map((kIdx) => (
+                      <input
+                        key={kIdx}
+                        type="text"
+                        value={slide.keywords[kIdx]}
+                        onPaste={handleSlidePaste}
+                        onChange={(ev) =>
+                          setSlides((prev) =>
+                            prev.map((s) => {
+                              if (s.id !== slide.id) return s;
+                              const nextKw: [string, string, string] = [...s.keywords];
+                              nextKw[kIdx] = ev.target.value;
+                              return { ...s, keywords: nextKw };
+                            }),
+                          )
+                        }
+                        placeholder={`关键词 ${kIdx + 1}`}
+                        className="h-8 rounded-lg border border-border-sub bg-bg-main px-2.5 text-xs text-text-main outline-none focus:border-accent"
+                      />
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setStage('SPEAK_1')}
+              className="mt-auto flex h-13 w-full items-center justify-center gap-2 rounded-xl bg-accent text-sm font-semibold text-white transition hover:brightness-110"
+            >
+              <span>开始上台（总计 {slides.reduce((a, b) => a + b.durationSec, 0)}s）</span>
+              <ArrowRight className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {/* 3. SPEAK_1 / SPEAK_EN / RETRY_2 */}
+        {(stage === 'SPEAK_1' || stage === 'SPEAK_EN' || stage === 'RETRY_2') && (
+          <div className="flex flex-1 flex-col justify-between gap-4">
+            {/* Top Goal Banner for Retry 2 */}
+            {stage === 'RETRY_2' && goalNote.trim() && (
+              <div className="rounded-xl border border-accent bg-accent/15 px-4 py-2.5 text-center text-sm font-semibold text-text-main">
+                唯一改进目标：{goalNote}
+              </div>
+            )}
+
+            {/* Big Studio Countdown */}
+            <div className="flex flex-col items-center pt-2 text-center">
+              <div className="tabular-nums text-7xl font-bold tracking-tight text-text-main sm:text-8xl">
+                {remainSec}
+                <span className="ml-1 text-2xl font-medium text-text-muted">s</span>
+              </div>
+
+              {isPpt && (
+                <div className="mt-2 flex items-center gap-3 text-xs text-text-muted">
+                  <span className="tabular-nums font-medium text-accent">
+                    第 {slideIdx + 1} / {slides.length} 页 · 本页剩余 {slideRemainSec}s
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleNextSlide}
+                    className="rounded-lg border border-border-sub bg-bg-card px-3 py-1 font-medium text-text-main hover:border-accent"
+                  >
+                    {slideIdx < slides.length - 1 ? '下一页' : '结束展示'}
+                  </button>
+                </div>
+              )}
+
+              {/* Minimal live volume meter */}
+              <div className="mt-4 h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-bg-card">
+                <div
+                  className={`h-full transition-all duration-150 ${
+                    silenceSec >= 4.0
+                      ? 'bg-warn-red'
+                      : silenceSec >= 2.5
+                        ? 'bg-warn-amber'
+                        : 'bg-accent'
+                  }`}
+                  style={{ width: `${Math.max(2, Math.round(liveRms * 100))}%` }}
+                />
+              </div>
+            </div>
+
+            {/* Title (always crisp) + Conclusion/Keywords (blur after 10s if enabled) */}
+            <div className="space-y-4 rounded-xl border border-border-sub bg-bg-card p-5 text-center">
+              <h2 className="text-lg font-semibold leading-snug text-text-main sm:text-xl">
+                {activeTitle}
+              </h2>
+
+              {(activeConclusion || activeKeywords.some((k) => k.trim())) && (
+                <div className={shouldBlurCues ? 'cue-blur-active' : 'cue-blur-clear'}>
+                  {activeConclusion && (
+                    <p className="text-base font-medium text-text-main">{activeConclusion}</p>
+                  )}
+                  {activeKeywords.some((k) => k.trim()) && (
+                    <div className="mt-3 flex flex-wrap justify-center gap-2">
+                      {activeKeywords.filter(Boolean).map((kw, i) => (
+                        <span
+                          key={i}
+                          className="rounded-full border border-border-sub bg-bg-main px-3 py-1 text-sm text-text-muted"
+                        >
+                          {kw}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* PPT collapsible transition helper */}
+            {isPpt && (
+              <div className="rounded-xl border border-border-sub bg-bg-card">
+                <button
+                  type="button"
+                  onClick={() => setTransitionOpen((v) => !v)}
+                  className="flex w-full items-center justify-between px-3.5 py-2 text-xs text-text-muted"
+                >
+                  <span>转场句提示</span>
+                  {transitionOpen ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                </button>
+                {transitionOpen && (
+                  <div className="flex flex-wrap gap-1.5 border-t border-border-sub p-3">
+                    {SIGNPOSTS.categories
+                      .filter((c) => c.id === 'contrast' || c.id === 'example' || c.id === 'close')
+                      .flatMap((c) => (activeSpeakLang === 'en' ? c.en.slice(0, 2) : c.zh.slice(0, 2)))
+                      .map((phrase, idx) => (
+                        <span
+                          key={idx}
+                          className="rounded border border-border-sub bg-bg-main px-2 py-1 text-xs text-text-muted"
+                        >
+                          {phrase}
+                        </span>
+                      ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Bottom 4-segment PREP progress lights */}
+            <div className="grid grid-cols-4 gap-2 pt-2">
+              {PREP_LIGHTS.map((seg) => {
+                const active = progressRatio >= seg.start && progressRatio < seg.end;
+                const passed = progressRatio >= seg.end;
+                return (
+                  <div
+                    key={seg.labelEn}
+                    className={`rounded-lg border px-2 py-2.5 text-center transition ${
+                      active
+                        ? 'border-accent bg-accent/15 text-text-main'
+                        : passed
+                          ? 'border-border-sub bg-bg-card text-text-muted/60'
+                          : 'border-border-sub bg-bg-card/40 text-text-muted'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">
+                      {seg.labelZh} / {seg.labelEn}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {recordingError && (
+              <div className="text-center text-xs text-warn-red">{recordingError}</div>
+            )}
+          </div>
+        )}
+
+        {/* 4. BRIDGE (bilingual_switch only) */}
+        {stage === 'BRIDGE' && (
+          <div className="flex flex-1 flex-col justify-center gap-5">
+            <div className="text-center">
+              <div className="text-xs font-medium text-text-muted">准备切入英文 · 同题再讲一遍</div>
+              <div className="tabular-nums mt-1 text-6xl font-bold text-accent">{remainSec}s</div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 rounded-xl border border-border-sub bg-bg-card p-4">
+              <div className="space-y-2.5">
+                <div className="text-xs font-medium text-text-muted">中文关键词</div>
+                {([0, 1, 2] as const).map((i) => (
+                  <div
+                    key={i}
+                    className="flex h-10 items-center rounded-lg border border-border-sub bg-bg-main px-3 text-sm text-text-main"
+                  >
+                    {keywords[i] || `关键词 ${i + 1}`}
+                  </div>
+                ))}
+              </div>
+              <div className="space-y-2.5">
+                <div className="text-xs font-medium text-text-muted">英文锚点词</div>
+                {([0, 1, 2] as const).map((i) => (
+                  <input
+                    key={i}
+                    type="text"
+                    value={enAnchors[i]}
+                    onChange={(ev) =>
+                      setEnAnchors((prev) => {
+                        const next: [string, string, string] = [...prev];
+                        next[i] = ev.target.value;
+                        return next;
+                      })
+                    }
+                    placeholder={`Anchor ${i + 1}`}
+                    className="h-10 w-full rounded-lg border border-border-sub bg-bg-main px-3 text-sm text-text-main outline-none focus:border-accent"
+                  />
+                ))}
+              </div>
+            </div>
+
+            {/* Expandable English signposts */}
+            <div className="rounded-xl border border-border-sub bg-bg-card">
+              <button
+                type="button"
+                onClick={() => setBridgeSignpostsOpen((v) => !v)}
+                className="flex w-full items-center justify-between px-4 py-2.5 text-xs font-medium text-text-main"
+              >
+                <span>英文路标词快捷卡片</span>
+                {bridgeSignpostsOpen ? (
+                  <ChevronUp className="h-4 w-4 text-text-muted" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 text-text-muted" />
+                )}
+              </button>
+              {bridgeSignpostsOpen && (
+                <div className="max-h-48 space-y-2 overflow-y-auto border-t border-border-sub p-3">
+                  {SIGNPOSTS.categories.map((cat) => (
+                    <div key={cat.id}>
+                      <div className="mb-1 text-[11px] font-medium text-accent">
+                        {cat.labelZh} / {cat.labelEn}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {cat.en.slice(0, 3).map((phrase, idx) => (
+                          <span
+                            key={idx}
+                            className="rounded border border-border-sub bg-bg-main px-2 py-1 text-[11px] text-text-muted"
+                          >
+                            {phrase}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 5. SHOCK_QA */}
+        {stage === 'SHOCK_QA' && (
+          <div className="flex flex-1 flex-col items-center justify-center gap-6 text-center">
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-warn-amber/50 bg-warn-amber/10 px-3 py-1 text-xs font-medium text-warn-amber">
+              {qaPhase === 'countdown' ? `${qaIceSec} 秒破冰倒计时` : '突袭追问录音中'}
+            </div>
+
+            <div className="tabular-nums text-7xl font-bold text-text-main">
+              {qaPhase === 'countdown' ? qaIceSec : remainSec}
+              <span className="ml-1 text-2xl font-medium text-text-muted">s</span>
+            </div>
+
+            <div className="w-full rounded-xl border border-border-sub bg-bg-card p-6">
+              <p className="text-lg font-semibold leading-relaxed text-text-main sm:text-xl">
+                {followUpText}
+              </p>
+            </div>
+
+            {qaPhase === 'recording' && (
+              <div className="h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-bg-card">
+                <div
+                  className={`h-full transition-all duration-150 ${
+                    silenceSec >= 4.0
+                      ? 'bg-warn-red'
+                      : silenceSec >= 2.5
+                        ? 'bg-warn-amber'
+                        : 'bg-accent'
+                  }`}
+                  style={{ width: `${Math.max(2, Math.round(liveRms * 100))}%` }}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 6. REVIEW */}
+        {stage === 'REVIEW' && (() => {
+          const tabs: ('try1' | 'bridge_en' | 'qa')[] = isBilingual
+            ? ['try1', 'bridge_en', 'qa']
+            : ['try1', 'qa'];
+          const currentTab: 'try1' | 'bridge_en' | 'qa' = captured[reviewTab]
+            ? reviewTab
+            : captured.try1
+              ? 'try1'
+              : captured.bridge_en
+                ? 'bridge_en'
+                : 'qa';
+          const item = captured[currentTab];
+          const tabLabels: Record<'try1' | 'bridge_en' | 'qa', string> = {
+            try1: isBilingual ? 'Try 1 (中文)' : 'Try 1',
+            bridge_en: 'English',
+            qa: '突袭追问 QA',
+          };
+          const fillersRef = item?.record.lang === 'en' ? EN_FILLERS : ZH_FILLERS;
+
+          return (
+            <div className="flex flex-1 flex-col gap-4 pb-6">
+              {/* Attempt Tabs */}
+              <div className="flex flex-wrap gap-2">
+                {tabs.map((t) => {
+                  if (!captured[t]) return null;
+                  return (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setReviewTab(t)}
+                      className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                        currentTab === t
+                          ? 'border-accent bg-accent/15 text-accent'
+                          : 'border-border-sub bg-bg-card text-text-muted hover:text-text-main'
+                      }`}
+                    >
+                      {tabLabels[t]}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {item && (
+                <>
+                  <TimelineHeatmap
+                    rmsTimeline={item.record.metrics.rmsTimeline}
+                    pauses={item.record.metrics.pauses}
+                    durationSec={item.record.metrics.durationSec}
+                    fillerTimestamps={item.record.metrics.fillerTimestamps}
+                    audioBlob={item.blob}
+                    onAddFiller={(ts) => addFillerToPhase(currentTab, ts)}
+                    onUndoFiller={() => undoFillerInPhase(currentTab)}
+                    label={tabLabels[currentTab]}
+                  />
+
+                  {/* 4 Basic Metrics */}
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    <div className="rounded-xl border border-border-sub bg-bg-card p-3">
+                      <div className="text-[11px] text-text-muted">开题延迟 TTFT</div>
+                      <div className="tabular-nums mt-1 text-xl font-bold text-text-main">
+                        {item.record.metrics.ttftSec.toFixed(1)}s
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-border-sub bg-bg-card p-3">
+                      <div className="text-[11px] text-text-muted">有效说话占比</div>
+                      <div className="tabular-nums mt-1 text-xl font-bold text-text-main">
+                        {Math.round(item.record.metrics.speakingRatio * 100)}%
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-border-sub bg-bg-card p-3">
+                      <div className="text-[11px] text-text-muted">≥2s 冷场次数</div>
+                      <div className="tabular-nums mt-1 text-xl font-bold text-text-main">
+                        {item.record.metrics.longPauseCount}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-border-sub bg-bg-card p-3">
+                      <div className="text-[11px] text-text-muted">水词密度 / 分</div>
+                      <div className="tabular-nums mt-1 text-xl font-bold text-warn-amber">
+                        {item.record.metrics.fillerPerMin.toFixed(1)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Common fillers reference chips */}
+                  <div className="rounded-xl border border-border-sub bg-bg-card p-3.5">
+                    <div className="mb-2 text-xs text-text-muted">
+                      回听抓词参考（不自动识别 · 听到就按 Space 或点「标水词」）：
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {fillersRef.map((word) => (
+                        <span
+                          key={word}
+                          className="rounded-full border border-border-sub bg-bg-main px-2.5 py-1 text-xs text-text-main"
+                        >
+                          {word}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* Single improvement goal (required to unlock Retry 2) */}
+              <div className="space-y-3 rounded-xl border border-border-sub bg-bg-card p-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-semibold text-text-main">
+                    本轮唯一改进目标
+                  </span>
+                  <span className="tabular-nums text-xs text-text-muted">
+                    {goalNote.length} / 20
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {GOAL_CHIPS.map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => setGoalNote(chip.slice(0, 20))}
+                      className={`rounded-full border px-2.5 py-1 text-xs transition ${
+                        goalNote === chip
+                          ? 'border-accent bg-accent/15 text-accent'
+                          : 'border-border-sub bg-bg-main text-text-muted hover:text-text-main'
+                      }`}
+                    >
+                      {chip}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  maxLength={20}
+                  value={goalNote}
+                  onChange={(ev) => setGoalNote(ev.target.value.slice(0, 20))}
+                  placeholder="自填不超过 20 字…"
+                  className="h-10 w-full rounded-lg border border-border-sub bg-bg-main px-3 text-sm text-text-main outline-none focus:border-accent"
+                />
+
+                {isBilingual && (
+                  <div className="flex items-center gap-2 pt-1 text-xs text-text-muted">
+                    <span>Try 2 重讲语言：</span>
+                    {(['en', 'zh'] as LangCode[]).map((code) => (
+                      <button
+                        key={code}
+                        type="button"
+                        onClick={() => setRetryLang(code)}
+                        className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                          retryLang === code
+                            ? 'border-accent bg-accent/15 text-accent'
+                            : 'border-border-sub bg-bg-main text-text-muted'
+                        }`}
+                      >
+                        {code === 'en' ? 'English（默认）' : '中文'}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyPrompt()}
+                  className="inline-flex h-11 items-center justify-center gap-1.5 rounded-xl border border-border-sub bg-bg-card px-4 text-xs font-medium text-text-main transition hover:border-accent sm:flex-1"
+                >
+                  {copiedPrompt ? (
+                    <Check className="h-4 w-4 text-good" />
+                  ) : (
+                    <Copy className="h-4 w-4" />
+                  )}
+                  <span>{copiedPrompt ? '已复制诊断提示词' : '复制离线 AI 诊断提示词'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!goalNote.trim()}
+                  onClick={() => setStage('RETRY_2')}
+                  className="flex h-11 items-center justify-center gap-2 rounded-xl bg-accent px-5 text-sm font-semibold text-white transition hover:brightness-110 disabled:opacity-40 sm:flex-1"
+                >
+                  <span>同题重讲 Try 2</span>
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* 7. DELTA */}
+        {stage === 'DELTA' && (() => {
+          const baseKey: 'bridge_en' | 'try1' =
+            isBilingual && captured.bridge_en && deltaCompareBase === 'bridge_en'
+              ? 'bridge_en'
+              : 'try1';
+          const baseItem = captured[baseKey];
+          const retryItem = captured.try2;
+
+          return (
+            <div className="flex flex-1 flex-col gap-4 pb-6">
+              {isBilingual && captured.bridge_en && captured.try1 && (
+                <div className="flex items-center gap-2 text-xs text-text-muted">
+                  <span>对比基准：</span>
+                  <button
+                    type="button"
+                    onClick={() => setDeltaCompareBase('bridge_en')}
+                    className={`rounded-lg border px-2.5 py-1 ${
+                      baseKey === 'bridge_en'
+                        ? 'border-accent bg-accent/15 text-accent'
+                        : 'border-border-sub bg-bg-card text-text-muted'
+                    }`}
+                  >
+                    English 首遍
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeltaCompareBase('try1')}
+                    className={`rounded-lg border px-2.5 py-1 ${
+                      baseKey === 'try1'
+                        ? 'border-accent bg-accent/15 text-accent'
+                        : 'border-border-sub bg-bg-card text-text-muted'
+                    }`}
+                  >
+                    Try 1 中文
+                  </button>
+                </div>
+              )}
+
+              {baseItem && retryItem && (
+                <DeltaCard
+                  baseline={baseItem.record.metrics}
+                  retry={retryItem.record.metrics}
+                  baselineLabel={baseKey === 'bridge_en' ? 'English 首遍' : 'Try 1'}
+                  retryLabel="Try 2"
+                />
+              )}
+
+              {/* Side-by-side playback & live Try 2 filler tagging */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {baseItem && (
+                  <TimelineHeatmap
+                    rmsTimeline={baseItem.record.metrics.rmsTimeline}
+                    pauses={baseItem.record.metrics.pauses}
+                    durationSec={baseItem.record.metrics.durationSec}
+                    fillerTimestamps={baseItem.record.metrics.fillerTimestamps}
+                    audioBlob={baseItem.blob}
+                    readOnly
+                    compact
+                    label={baseKey === 'bridge_en' ? 'English 首遍' : 'Try 1'}
+                  />
+                )}
+                {retryItem && (
+                  <TimelineHeatmap
+                    rmsTimeline={retryItem.record.metrics.rmsTimeline}
+                    pauses={retryItem.record.metrics.pauses}
+                    durationSec={retryItem.record.metrics.durationSec}
+                    fillerTimestamps={retryItem.record.metrics.fillerTimestamps}
+                    audioBlob={retryItem.blob}
+                    onAddFiller={(ts) => addFillerToPhase('try2', ts)}
+                    onUndoFiller={() => undoFillerInPhase('try2')}
+                    compact
+                    label="Try 2 重讲（可打标）"
+                  />
+                )}
+              </div>
+
+              <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+                <button
+                  type="button"
+                  onClick={handleStartAnother}
+                  className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-accent text-sm font-semibold text-white transition hover:brightness-110"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  <span>再来一题</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmExit}
+                  className="flex h-12 flex-1 items-center justify-center rounded-xl border border-border-sub bg-bg-card text-sm font-medium text-text-main transition hover:border-accent"
+                >
+                  回首页
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+      </main>
+
+      {/* Exit 2-step confirmation modal (during speaking stages) */}
+      {exitModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-xs space-y-4 rounded-xl border border-border-sub bg-bg-card p-5">
+            <h3 className="text-base font-semibold text-text-main">确定退出本轮训练？</h3>
+            <p className="text-xs leading-relaxed text-text-muted">
+              当前正在高压录音中，退出后本轮未完成的录音不会归档。
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setExitModalOpen(false)}
+                className="h-9 flex-1 rounded-lg border border-border-sub bg-bg-main text-xs font-medium text-text-main"
+              >
+                继续讲
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmExit}
+                className="h-9 flex-1 rounded-lg bg-warn-red text-xs font-semibold text-white"
+              >
+                确定退出
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Interruption / Permission Lost Modal */}
+      {interruptReason && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+          <div className="w-full max-w-sm space-y-4 rounded-xl border border-warn-red/50 bg-bg-card p-5">
+            <div className="flex items-center gap-2 text-warn-red">
+              <AlertTriangle className="h-5 w-5 shrink-0" />
+              <h3 className="text-base font-semibold">麦克风已中断</h3>
+            </div>
+            <p className="text-xs leading-relaxed text-text-muted">{interruptReason}</p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={handleConfirmExit}
+                className="h-10 flex-1 rounded-lg border border-border-sub bg-bg-main text-xs font-medium text-text-muted"
+              >
+                返回首页
+              </button>
+              <button
+                type="button"
+                disabled={reauthorizing}
+                onClick={() => void handleReauthorize()}
+                className="h-10 flex-1 rounded-lg bg-accent text-xs font-semibold text-white disabled:opacity-60"
+              >
+                {reauthorizing ? '授权中…' : '重新授权并继续'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

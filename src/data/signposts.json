@@ -1,0 +1,99 @@
+{
+  "categories": [
+    {
+      "id": "open",
+      "labelZh": "起头 / 定调",
+      "labelEn": "Opening",
+      "zh": [
+        "直接说结论，我觉得……",
+        "这个问题可以分两方面看。",
+        "先不绕弯子，核心其实就一点：",
+        "如果只挑一个最关键的因素，我会选……",
+        "我的看法很明确，而且原因很实在。"
+      ],
+      "en": [
+        "To be direct, I think...",
+        "There are really two sides to this.",
+        "The short answer comes down to one thing:",
+        "If I had to pick the single biggest factor, it would be...",
+        "I lean toward one side here, mostly because..."
+      ]
+    },
+    {
+      "id": "contrast",
+      "labelZh": "转折 / 让步",
+      "labelEn": "Contrast",
+      "zh": [
+        "不过反过来讲……",
+        "表面上看是这样，但真正麻烦的是……",
+        "我承认这一点有道理，可问题在于……",
+        "换个角度想，如果我们把条件调苛刻一点呢？",
+        "真正拉开差距的，往往不是前面那点，而是……"
+      ],
+      "en": [
+        "On the flip side, though...",
+        "Fair point, and yet the catch is...",
+        "That sounds good on paper, but in practice...",
+        "Flip the situation around for a second.",
+        "What actually separates the two is..."
+      ]
+    },
+    {
+      "id": "example",
+      "labelZh": "举例子 / 拉画面",
+      "labelEn": "Example",
+      "zh": [
+        "拿平时最常见的情况来说……",
+        "举个简单的画面，你就秒懂了。",
+        "就拿我身边的经历举例……",
+        "打个不太严谨但很直观的比方……",
+        "放到实际场景里看，结果就非常明显："
+      ],
+      "en": [
+        "Take a super common scenario:",
+        "Picture this for a second.",
+        "A concrete example makes this obvious:",
+        "To put it simply, it works a lot like...",
+        "In day-to-day life, you see this whenever..."
+      ]
+    },
+    {
+      "id": "stall",
+      "labelZh": "争取思考时间 / 缓冲",
+      "labelEn": "Buying Time",
+      "zh": [
+        "这个问题挺刁钻的，让我捋清两点。",
+        "你刚才问的核心，其实是在问……对吧？",
+        "让我想一个最贴切的例子……",
+        "先不急着下绝对结论，看具体前提。",
+        "如果把你这个问题拆开看，最先要解决的是……"
+      ],
+      "en": [
+        "That is a sharp question—let me break it into two parts.",
+        "So if I heard you right, you are asking whether...",
+        "Good point. Let me pull up the clearest example.",
+        "I do not want to oversimplify this, because it depends on...",
+        "The piece I would look at first is..."
+      ]
+    },
+    {
+      "id": "close",
+      "labelZh": "收尾 / 回扣",
+      "labelEn": "Closing",
+      "zh": [
+        "所以绕回来，我的核心观点还是……",
+        "总结成一句话就是……",
+        "与其纠结完美答案，不如先做到……",
+        "这也是为什么我更看好第二种做法。",
+        "以上就是我的想法，有哪一点你想展开聊？"
+      ],
+      "en": [
+        "So circling back, my main takeaway is...",
+        "If I sum that up in one line...",
+        "Instead of chasing perfection, the better move is...",
+        "That is why I would bet on the second approach.",
+        "That covers my take—feel free to push back on any part."
+      ]
+    }
+  ]
+}
